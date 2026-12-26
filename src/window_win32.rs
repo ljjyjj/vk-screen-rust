@@ -1,6 +1,6 @@
 // 原生 Win32 控制台：自绘 UI（Canvas 光栅 + GDI+ 文字），双缓冲、无闪烁、零依赖
 //
-// 设计稿（GPT 出的那张）：左侧导航栅 + 双屏预览卡 + 场景设置 / 显示选项 + 底部状态栅。
+// 设计稿（GPT 出的那张）：左侧导航栏 + 双屏预览卡 + 场景设置 / 显示选项 + 底部状态栏。
 // 这里全部用 Canvas 手绘 + 命中矩形实现，不嵌入任何浏览器控件：
 //   · 双击 exe 直接出原生窗口，没有 cmd 黑框
 //   · 整屏一次 StretchDIBits，双缓冲，不闪
@@ -258,6 +258,8 @@ extern "system" {
     fn SendMessageW(h: Hwnd, m: u32, w: usize, l: isize) -> isize;
     fn PostMessageW(h: Hwnd, m: u32, w: usize, l: isize) -> i32;
     fn AdjustWindowRectEx(r: *mut Rect, style: u32, menu: i32, ex: u32) -> i32;
+    fn GetWindowLongPtrW(h: Hwnd, idx: i32) -> isize;
+    fn SetWindowLongPtrW(h: Hwnd, idx: i32, v: isize) -> isize;
 }
 
 #[link(name = "gdi32")]
@@ -318,7 +320,7 @@ pub fn single_instance() -> bool {
     }
 }
 
-/// 窗口线程的退出路径也要留痕：排查"进程无声消失"时，看看最后是 WM_CLOSE、WM_DESTROY 还是什么都没写
+/// 窗口线程的退出路径也要留痕：排查“进程无声消失”时，看看最后是 WM_CLOSE、WM_DESTROY 还是什么都没写
 fn wlog(msg: &str) {
     use std::io::Write;
     let p = std::env::current_exe()
@@ -350,7 +352,7 @@ fn title() -> String {
 }
 
 /// 把已经收起的窗口叫回来。
-/// 只读一个原子 HWND，绝不从别的线程碰 APP（APP 归窗口线程独占，跨线程取 &'static mut 是 UB）。
+/// 只读一个原子 HWND，绠不从别的线程碰窗口实例（实例指针在窗口线程的 GWLP_USERDATA 里）。
 /// 真正的 ShowWindow 由窗口线程在自己的消息循环里做（WM_SHOWREQ）。
 pub fn show_main() {
     let h = HWND.load(Ordering::SeqCst);
@@ -360,6 +362,18 @@ pub fn show_main() {
     unsafe {
         PostMessageW(h, WM_SHOWREQ, 0, 0);
     }
+}
+
+/// 请窗口线程结束消息循环（渲染线程收到 quit 后调用）。
+/// 返回 false 表示窗口还不存在/已销毁，调用方需要自己兜底退出。
+/// 走这条路而不是 std::process::exit，是为了让 run() 正常返回、所有 Drop 都跑到：
+/// 句柄、GDI+ 对象、管道都能按顺序收掉。
+pub fn request_quit() -> bool {
+    let h = HWND.load(Ordering::SeqCst);
+    if h == 0 {
+        return false;
+    }
+    unsafe { PostMessageW(h, WM_REQQUIT, 0, 0) != 0 }
 }
 
 /// 已经有一份在跑？通过本机 8787 让它把窗口弹出来，然后新进程直接退出
@@ -506,17 +520,47 @@ struct App {
     boot: Option<bool>,
 }
 
-static mut APP: *mut App = std::ptr::null_mut();
-fn app() -> &'static mut App {
-    unsafe { &mut *APP }
+/* 窗口实例指针不放全局变量：
+ *   static mut APP: *mut App 这种写法，意味着"任何线程、任何时刻"都能凭空拿到一个 &'static mut App。
+ *   wndproc 在 WM_PAINT / WM_MOUSEMOVE / WM_LBUTTONUP / WM_CLOSE 都会取它，而消息是会重入的
+ *   （模态文件对话框 GetOpenFileNameW 期间系统仍然派发绘制/鼠标消息），一旦重入就可能同时存在
+ *   两个 &mut App —— 这正是"每次栈都不同的随机 0xC0000005"最典型的来源。
+ *   现在把指针存进窗口自己的 GWLP_USERDATA：只有持有 HWND、且只在该窗口线程的消息处理里能取到，
+ *   没有任何全局可变状态可供跨线程改写。 */
+const GWLP_USERDATA: i32 = -21;
+
+fn app_mut(hwnd: Hwnd) -> Option<&'static mut App> {
+    if hwnd == 0 {
+        return None;
+    }
+    let p = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut App;
+    if p.is_null() {
+        None
+    } else {
+        // 安全前提：该指针只在窗口线程的消息处理中取出，且窗口销毁前不会被释放
+        Some(unsafe { &mut *p })
+    }
 }
 
 /// 窗口句柄：唯一允许被别的线程读取的东西（原子量，只读）
 static HWND: AtomicIsize = AtomicIsize::new(0);
 
-static mut SCALE: f32 = 1.0;
+/// 缩放系数用原子量存 f32 的位模式：设好一次之后只读。
+/// 原来是 `static mut SCALE: f32`，绘制线程和布局读它时没有任何同步保证。
+static SCALE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3F80_0000); // 1.0f32
+
+fn set_scale(v: f32) {
+    if v.is_finite() && v > 0.1 {
+        SCALE_BITS.store(v.to_bits(), Ordering::SeqCst);
+    }
+}
+
+fn scale() -> f32 {
+    f32::from_bits(SCALE_BITS.load(Ordering::SeqCst))
+}
+
 fn s(v: i32) -> i32 {
-    unsafe { (v as f32 * SCALE).round() as i32 }
+    (v as f32 * scale()).round() as i32
 }
 /// 逻辑坐标矩形 → 实际像素矩形（布局代码全用逻辑坐标写，改 DPI 只需要动 SCALE）
 fn R(l: i32, t: i32, r: i32, b: i32) -> Rect {
@@ -695,3 +739,5 @@ fn icon(cv: &mut Canvas, x: i32, y: i32, sz: i32, kind: u8, col: Col) {
         }
     }
 }
+
+
