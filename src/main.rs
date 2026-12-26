@@ -123,8 +123,9 @@ fn main() {
         });
     }
 
-    // 渲染 + 推流线程
-    {
+    // 渲染 + 推流线程。句柄要留着：退出时必须 join 它，
+    // 否则主线程直接返回会把正在写 USB 帧的线程连根拔掉（xHCI 可能整机僵死）。
+    let render_h = {
         let sh = sh.clone();
         let rt = rt.clone();
         let st = st.clone();
@@ -419,8 +420,8 @@ fn main() {
                     std::thread::sleep(rest);
                 }
             }
-        });
-    }
+        })
+    };
 
     // 主线程跑窗口。注意：点「退出」/关窗会走到这里，别直接 return —— 先让渲染线程把桥优雅收掉，
     // 否则进程一没，USB 句柄落在半空，xHCI 有可能整机僵死。
@@ -432,18 +433,27 @@ fn main() {
             r.quit = true;
         }
     }
+    // 等渲染线程自己收尾（它退出前会 retire() 桥：关管道 → 轮询 → 兜底），
+    // join 之后再返回，进程结束这一刻 USB 这条线一定是干净的
+    let _ = render_h.join();
+    trace_exit("渲染线程已 join", 6);
+    push::append_log(&log, "render thread joined -> clean exit");
     // 渲染线程在退出前已经 retire() 过桥（关管道 → 轮询 → 兜底 kill），
-    // 这里只留一点时间让它把最后一行日志写完，然后正常返回结束进程（所有 Drop 都会跑到）
-    std::thread::sleep(Duration::from_millis(400));
+    // 这里只留一点时间让日志落盘，然后正常返回结束进程（所有 Drop 都会跑到）
+    std::thread::sleep(Duration::from_millis(120));
     trace_exit("兜底：主线程正常返回", 5);
     close_crash_fd();
 }
 
 /// 正常退出时把崩溃日志句柄关掉；异常路径里不关（进程马上就没了，交给系统回收）。
+/// 先立"已关闭"标志再换出句柄：探针那边先读标志，就不会出现
+/// "读到旧句柄 → 探针 WriteFile 时句柄已被 CloseHandle、数值又被系统复用" 的脏写。
 fn close_crash_fd() {
     extern "system" {
         fn CloseHandle(h: isize) -> i32;
     }
+    CRASH_OFF.store(true, std::sync::atomic::Ordering::SeqCst);
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     let h = CRASH_FD.swap(0, std::sync::atomic::Ordering::SeqCst);
     if h != 0 {
         unsafe {
@@ -465,6 +475,8 @@ extern "system" {
 /// 异常里绝不能碰 Rust 的堆（malloc）——如果崩在堆锁内部，再分配就是二次崩溃，
 /// 现场会被"探针自己"吃掉，看起来就变成"什么都没有就没了"。
 static CRASH_FD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// 正常退出已经关过句柄 → 探针从此不再写（防止句柄值被系统复用后写到别的内核对象上）
+static CRASH_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static mut CRASH_BUF: [u8; 768] = [0; 768];
 
 unsafe fn buf_push(buf: &mut [u8], pos: &mut usize, s: &[u8]) {
@@ -546,7 +558,11 @@ extern "system" fn on_fatal(info: *mut ExceptionPointers) -> i32 {
             buf_push(buf, &mut p, b"<no record>");
         }
         buf_push(buf, &mut p, b"\n");
-        let h = CRASH_FD.load(std::sync::atomic::Ordering::Relaxed);
+        let h = if CRASH_OFF.load(std::sync::atomic::Ordering::Relaxed) {
+            0
+        } else {
+            CRASH_FD.load(std::sync::atomic::Ordering::Relaxed)
+        };
         if h != 0 {
             let mut written: u32 = 0;
             WriteFile(h, buf.as_ptr() as *const std::ffi::c_void, p as u32, &mut written, std::ptr::null_mut());
