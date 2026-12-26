@@ -1045,10 +1045,20 @@ pub fn run(ui: Arc<Mutex<UiData>>) {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
-        // 消息循环结束（退出/关窗）：先留一点时间让渲染线程看到 quit 标志并停手，
-        // 再显式销毁窗口，把 App（含 GDI+ 对象）在窗口线程自己的栈上安全收掉
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        wlog("消息循环结束 -> DestroyWindow 收尾");
+        // 消息循环结束（退出/关窗）：先确认渲染线程真的停手了（它 retire 完桥会立 stopped 标志），
+        // 最多等 2 秒，超时就继续往下走（宁可收尾略早也不能卡死在退出流程里），
+        // 然后再显式销毁窗口，把 App（含 GDI+ 对象）在窗口线程自己的栈上安全收掉
+        let t_wait = std::time::Instant::now();
+        while !crate::push::RENDER_STOPPED.load(Ordering::SeqCst)
+            && t_wait.elapsed() < std::time::Duration::from_millis(2000)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        wlog(if crate::push::RENDER_STOPPED.load(Ordering::SeqCst) {
+            "消息循环结束 -> 渲染线程已停手 -> DestroyWindow 收尾"
+        } else {
+            "消息循环结束 -> 等渲染线程超时（2s）-> 照常 DestroyWindow 收尾"
+        });
         unsafe { DestroyWindow(hwnd) };
     }
 }
