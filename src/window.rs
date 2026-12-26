@@ -1,12 +1,23 @@
-// 原生 Win32 控制面板：自绘 UI（Canvas 光栅 + GDI+ 文字），双缓冲、无闪烁、零依赖
+// 原生 Win32 控制台：自绘 UI（Canvas 光栅 + GDI+ 文字），双缓冲、无闪烁、零依赖
+//
+// 设计稿（GPT 出的那张）：左侧导航栅 + 双屏预览卡 + 场景设置 / 显示选项 + 底部状态栅。
+// 这里全部用 Canvas 手绘 + 命中矩形实现，不嵌入任何浏览器控件：
+//   · 双击 exe 直接出原生窗口，没有 cmd 黑框
+//   · 整屏一次 StretchDIBits，双缓冲，不闪
+//   · 命中矩形和绘制用同一套 s() 缩放，DPI 改了也不会点歪
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::assets::Assets;
 use crate::canvas::{self, Canvas, Col};
 use crate::config::Config;
 use crate::scene::Align;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub struct UiData {
     pub cfg: Config,
@@ -20,6 +31,22 @@ pub struct UiData {
     pub bw: u32,
     pub bh: u32,
     pub restart_requested: bool,
+    pub frames: u64,
+    pub fps: u32,
+    pub fails: u64,
+    pub devices: u32,
+    pub cpu: i32,
+    pub up: u64,
+}
+
+/// 渲染线程每 200ms 往窗口喂一次的统计量
+pub struct Pub {
+    pub frames: u64,
+    pub fps: u32,
+    pub fails: u64,
+    pub devices: u32,
+    pub cpu: i32,
+    pub up: u64,
 }
 
 pub fn publish(
@@ -32,6 +59,7 @@ pub fn publish(
     bh: u32,
     status: &str,
     online: bool,
+    ps: Pub,
 ) {
     if let Ok(mut u) = ui.lock() {
         u.cold.clear();
@@ -44,6 +72,12 @@ pub fn publish(
         u.bh = bh;
         u.status = status.to_string();
         u.online = online;
+        u.frames = ps.frames;
+        u.fps = ps.fps;
+        u.fails = ps.fails;
+        u.devices = ps.devices;
+        u.cpu = ps.cpu;
+        u.up = ps.up;
     }
 }
 
@@ -67,6 +101,21 @@ impl Rect {
     }
     fn has(&self, x: i32, y: i32) -> bool {
         x >= self.l && x < self.r && y >= self.t && y < self.b
+    }
+    fn w(&self) -> i32 {
+        self.r - self.l
+    }
+    fn h(&self) -> i32 {
+        self.b - self.t
+    }
+    fn cx(&self) -> i32 {
+        (self.l + self.r) / 2
+    }
+    fn cy(&self) -> i32 {
+        (self.t + self.b) / 2
+    }
+    fn inset(&self, d: i32) -> Rect {
+        Rect::new(self.l + d, self.t + d, self.r - d, self.b - d)
     }
 }
 
@@ -207,6 +256,8 @@ extern "system" {
     fn SetForegroundWindow(h: Hwnd) -> i32;
     fn IsIconic(h: Hwnd) -> i32;
     fn SendMessageW(h: Hwnd, m: u32, w: usize, l: isize) -> isize;
+    fn PostMessageW(h: Hwnd, m: u32, w: usize, l: isize) -> i32;
+    fn AdjustWindowRectEx(r: *mut Rect, style: u32, menu: i32, ex: u32) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -226,6 +277,11 @@ extern "system" {
         usage: u32,
         rop: u32,
     ) -> i32;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(h: Hwnd, attr: u32, pv: *const c_void, cb: u32) -> i32;
 }
 
 #[link(name = "comdlg32")]
@@ -262,6 +318,19 @@ pub fn single_instance() -> bool {
     }
 }
 
+/// 窗口线程的退出路径也要留痕：排查"进程无声消失"时，看看最后是 WM_CLOSE、WM_DESTROY 还是什么都没写
+fn wlog(msg: &str) {
+    use std::io::Write;
+    let p = std::env::current_exe()
+        .ok()
+        .and_then(|x| x.parent().map(|d| d.join("push.log")));
+    if let Some(p) = p {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            let _ = writeln!(f, "[WND] {}", msg);
+        }
+    }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
     v.push(0);
@@ -276,19 +345,20 @@ pub fn init_dpi() {
     }
 }
 
-const TITLE: &str = "VK 双屏控制台";
+fn title() -> String {
+    format!("VK 双屏控制台 v{}", env!("CARGO_PKG_VERSION"))
+}
 
-/// 把已经收起的窗口叫回来（由 /show 请求触发，跳进程可靠）
+/// 把已经收起的窗口叫回来。
+/// 只读一个原子 HWND，绝不从别的线程碰 APP（APP 归窗口线程独占，跨线程取 &'static mut 是 UB）。
+/// 真正的 ShowWindow 由窗口线程在自己的消息循环里做（WM_SHOWREQ）。
 pub fn show_main() {
+    let h = HWND.load(Ordering::SeqCst);
+    if h == 0 {
+        return;
+    }
     unsafe {
-        if APP.is_null() {
-            return;
-        }
-        let a = app();
-        if a.hwnd != 0 {
-            ShowWindow(a.hwnd, 9);
-            SetForegroundWindow(a.hwnd);
-        }
+        PostMessageW(h, WM_SHOWREQ, 0, 0);
     }
 }
 
@@ -308,7 +378,7 @@ pub fn activate_existing() -> bool {
     }
     if !ok {
         unsafe {
-            let t = wide(TITLE);
+            let t = wide(&title());
             let h = FindWindowW(std::ptr::null(), t.as_ptr());
             if h != 0 {
                 if IsIconic(h) != 0 {
@@ -324,57 +394,66 @@ pub fn activate_existing() -> bool {
     ok
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/* ---------------- 指令 ---------------- */
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Cmd {
+    Nav(u8),
     Theme(usize),
     Fps(u32),
-    ColdP(&'static str),
-    PanelP(&'static str),
-    FitCold,
-    FitBox,
-    PickColdImg,
-    PickColdVid,
-    PickBoxImg,
-    PickBoxVid,
+    ColdMode(&'static str),
+    BoxMode(&'static str),
+    Drop(u8),
+    Pick(u8, u8),
+    FitCold(bool),
+    FitBox(bool),
+    Rot(u8),
+    PickCold,
+    PickBox,
+    Temps,
+    AutoStart,
+    BootStart,
     Restart,
-    OpenDir,
-    Reset,
-    Rot,
-    Hide,
+    Min,
     Quit,
+    Reset,
+    OpenDir,
+    OpenLog,
+    OpenWeb,
+    OpenRepo,
     None,
 }
 
-const W: i32 = 1100;
-const H: i32 = 720;
+/* ---------------- 尺寸 & 配色 ---------------- */
 
-/* ---------- 颜色 ---------- */
+const W: i32 = 1180;
+const H: i32 = 760;
+const SIDE_W: i32 = 104;
+const TOP_H: i32 = 58;
+const BOT_H: i32 = 60;
+
 fn cbg1() -> Col {
-    [8, 11, 17]
+    [11, 15, 24]
 }
 fn cbg2() -> Col {
-    [14, 20, 31]
+    [7, 9, 14]
 }
-fn cpanel() -> Col {
-    [14, 19, 28]
-}
-fn ccard() -> Col {
-    [23, 29, 40]
-}
-fn ccardhover() -> Col {
-    [34, 42, 56]
-}
-fn cborder() -> Col {
-    [42, 51, 67]
-}
-fn ctext() -> Col {
-    [233, 239, 247]
-}
-fn cdim() -> Col {
-    [136, 150, 170]
-}
-fn cok() -> Col {
-    [104, 222, 148]
+
+#[derive(Clone, Copy)]
+struct Pal {
+    bg1: Col,
+    bg2: Col,
+    side: Col,
+    card: Col,
+    card2: Col,
+    line: Col,
+    txt: Col,
+    dim: Col,
+    dim2: Col,
+    ok: Col,
+    red: Col,
+    acc: Col,
+    accd: Col,
 }
 
 fn mix(a: Col, b: Col, t: f32) -> Col {
@@ -385,9 +464,31 @@ fn mix(a: Col, b: Col, t: f32) -> Col {
     ]
 }
 
+fn pal(theme: &str) -> Pal {
+    let t = crate::theme::get(theme);
+    Pal {
+        bg1: cbg1(),
+        bg2: cbg2(),
+        side: [12, 16, 25],
+        card: [18, 23, 34],
+        card2: [23, 29, 43],
+        line: [36, 44, 60],
+        txt: [234, 240, 248],
+        dim: [148, 162, 182],
+        dim2: [102, 116, 136],
+        ok: [62, 208, 130],
+        red: [225, 88, 76],
+        acc: t.major,
+        accd: mix(t.major, [14, 20, 34], 0.55),
+    }
+}
+
+/* ---------------- 应用状态 ---------------- */
+
 struct App {
     ui: Arc<Mutex<UiData>>,
-    hits: Vec<( Rect, Cmd)>,
+    hits: Vec<(Rect, Cmd)>,
+    drops: Vec<(Rect, u8, Vec<&'static str>, usize)>,
     cv: Canvas,
     assets: Assets,
     scale: f32,
@@ -396,6 +497,13 @@ struct App {
     hover: Cmd,
     hwnd: Hwnd,
     hicon: Hs,
+    page: u8,
+    open_drop: u8,
+    cold_tmp: Vec<u8>,
+    box_tmp: Vec<u8>,
+    mem_mb: u32,
+    mem_at: Option<Instant>,
+    boot: Option<bool>,
 }
 
 static mut APP: *mut App = std::ptr::null_mut();
@@ -403,18 +511,28 @@ fn app() -> &'static mut App {
     unsafe { &mut *APP }
 }
 
+/// 窗口句柄：唯一允许被别的线程读取的东西（原子量，只读）
+static HWND: AtomicIsize = AtomicIsize::new(0);
+
 static mut SCALE: f32 = 1.0;
 fn s(v: i32) -> i32 {
     unsafe { (v as f32 * SCALE).round() as i32 }
 }
+/// 逻辑坐标矩形 → 实际像素矩形（布局代码全用逻辑坐标写，改 DPI 只需要动 SCALE）
+fn R(l: i32, t: i32, r: i32, b: i32) -> Rect {
+    Rect::new(s(l), s(t), s(r), s(b))
+}
 
+/* ---------------- 基础绘制 ---------------- */
+
+#[inline(never)]
 fn rnd(cv: &mut Canvas, r: Rect, rad: i32, col: Col, a: f32) {
-    let rad = rad.max(0);
-    let (x, y, w, h) = (r.l, r.t, r.r - r.l, r.b - r.t);
+    let rad = rad.max(0).min((r.w() / 2).min(r.h() / 2));
+    let (x, y, w, h) = (r.l, r.t, r.w(), r.h());
     if w <= 0 || h <= 0 {
         return;
     }
-    if rad == 0 || w <= 2 * rad || h <= 2 * rad {
+    if rad == 0 {
         cv.rect(x, y, w, h, col, a);
         return;
     }
@@ -427,696 +545,741 @@ fn rnd(cv: &mut Canvas, r: Rect, rad: i32, col: Col, a: f32) {
     cv.disc((x + w) as f64 - rf, (y + h) as f64 - rf, rf, col, a);
 }
 
-fn grad(cv: &mut Canvas, r: Rect, c1: Col, c2: Col, a: f32) {
-    let h = (r.b - r.t).max(1);
+#[inline(never)]
+fn grad_v(cv: &mut Canvas, r: Rect, c1: Col, c2: Col, a: f32) {
+    let h = r.h().max(1);
     for i in 0..h {
         let t = i as f32 / (h as f32 - 1.0).max(1.0);
-        cv.rect(r.l, r.t + i, r.r - r.l, 1, mix(c1, c2, t), a);
+        cv.rect(r.l, r.t + i, r.w(), 1, mix(c1, c2, t), a);
     }
 }
 
-fn card(cv: &mut Canvas, r: Rect, fillc: Col, borderc: Col) {
-    rnd(cv, r, s(14), borderc, 1.0);
-    rnd(
-        cv,
-        Rect::new(r.l + s(1), r.t + s(1), r.r - s(1), r.b - s(1)),
-        s(13),
-        fillc,
-        1.0,
-    );
+/// 带 1px 描边的卡片
+fn card(cv: &mut Canvas, r: Rect, fill: Col, line: Col) {
+    let rad = s(12);
+    rnd(cv, r, rad, line, 1.0);
+    rnd(cv, r.inset(s(1)), rad - s(1), fill, 1.0);
 }
 
-fn txt(a: &mut App, x: i32, y: i32, t: &str, px: i32, col: Col, align: Align, bold: bool) {
+fn cardr(cv: &mut Canvas, r: Rect, fill: Col, line: Col, rad: i32) {
+    rnd(cv, r, rad, line, 1.0);
+    rnd(cv, r.inset(s(1)), (rad - s(1)).max(0), fill, 1.0);
+}
+
+fn line(cv: &mut Canvas, x0: i32, y0: i32, x1: i32, y1: i32, wd: i32, col: Col) {
+    cv.line(x0, y0, x1, y1, wd.max(1), col, 1.0);
+}
+
+fn txt(a: &mut App, x: i32, y: i32, t: &str, px: i32, col: Col, al: Align, bold: bool) {
     let sc = a.scale;
-    let px = (px as f32 * sc).round() as i32;
-    a.assets.draw_text(&mut a.cv, x, y, t, px, col, align, bold);
+    let p = (px as f32 * sc).round() as i32;
+    a.assets.draw_text(&mut a.cv, x, y, t, p, col, al, bold);
 }
 
-fn blit(dst: &mut Canvas, src: &[u8], sw: i32, sh: i32, r: Rect) {
-    let (dw, dh) = (r.r - r.l, r.b - r.t);
-    if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || src.len() < (sw * sh * 4) as usize {
-        return;
-    }
-    for y in 0..dh {
-        let sy = ((y as f64 * sh as f64 / dh as f64) as i32).min(sh - 1);
-        for x in 0..dw {
-            let sx = ((x as f64 * sw as f64 / dw as f64) as i32).min(sw - 1);
-            let si = ((sy * sw + sx) * 4) as usize;
-            let b = src[si] as f32 / 255.0;
-            let g = src[si + 1] as f32 / 255.0;
-            let rr = src[si + 2] as f32 / 255.0;
-            dst.px(
-                r.l + x,
-                r.t + y,
-                [(rr * 255.0) as i32, (g * 255.0) as i32, (b * 255.0) as i32],
-                1.0,
-            );
+/// 在矩形里垂直居中画一行字
+fn tcx(a: &mut App, r: Rect, t: &str, px: i32, col: Col, bold: bool) {
+    let sc = a.scale;
+    let y = r.cy() - ((px as f32 * sc).round() as i32) / 2 - s(1);
+    txt(a, r.cx(), y, t, px, col, Align::Center, bold);
+}
+
+/// 左对齐、垂直居中
+fn tlx(a: &mut App, x: i32, r: Rect, t: &str, px: i32, col: Col, bold: bool) {
+    let sc = a.scale;
+    let y = r.cy() - ((px as f32 * sc).round() as i32) / 2 - s(1);
+    txt(a, x, y, t, px, col, Align::Left, bold);
+}
+
+fn dot(cv: &mut Canvas, cx: i32, cy: i32, r: i32, col: Col) {
+    cv.disc(cx as f64, cy as f64, r as f64, col, 1.0);
+}
+
+/* ---------------- 图标（全部用线/圆拼，不依赖字体） ---------------- */
+
+#[inline(never)]
+fn icon(cv: &mut Canvas, x: i32, y: i32, sz: i32, kind: u8, col: Col) {
+    let t = (sz / 10).max(2);
+    let (cx, cy) = (x + sz / 2, y + sz / 2);
+    match kind {
+        // 0 主页
+        0 => {
+            line(cv, x, y + sz / 2, x + sz / 2, y, t, col);
+            line(cv, x + sz / 2, y, x + sz, y + sz / 2, t, col);
+            line(cv, x + sz / 5, y + sz / 2 - t, x + sz / 5, y + sz, t, col);
+            line(cv, x + sz - sz / 5, y + sz / 2 - t, x + sz - sz / 5, y + sz, t, col);
+            line(cv, x + sz / 5, y + sz - t, x + sz - sz / 5, y + sz - t, t, col);
+        }
+        // 1 场景（图片）
+        1 => {
+            line(cv, x, y + sz / 6, x + sz, y + sz / 6, t, col);
+            line(cv, x, y + sz - sz / 6, x + sz, y + sz - sz / 6, t, col);
+            line(cv, x, y + sz / 6, x, y + sz - sz / 6, t, col);
+            line(cv, x + sz, y + sz / 6, x + sz, y + sz - sz / 6, t, col);
+            dot(cv, x + sz / 4, y + sz / 3, (sz / 12).max(1), col);
+            line(cv, x + sz / 6, y + sz - sz / 3, x + sz / 2, y + sz / 2 + sz / 12, t, col);
+            line(cv, x + sz / 2, y + sz / 2 + sz / 12, x + sz - sz / 6, y + sz - sz / 3, t, col);
+        }
+        // 2 设置（齿轮）
+        2 => {
+            cv.circle(cx as f64, cy as f64, (sz as f64) * 0.40, t, col, 1.0);
+            cv.circle(cx as f64, cy as f64, (sz as f64) * 0.12, t, col, 1.0);
+            for i in 0..6 {
+                let a = i as f64 * std::f64::consts::PI / 3.0;
+                let (c, sn) = (a.cos(), a.sin());
+                let r0 = sz as f64 * 0.40;
+                let r1 = sz as f64 * 0.50;
+                line(
+                    cv,
+                    cx + (c * r0) as i32,
+                    cy + (sn * r0) as i32,
+                    cx + (c * r1) as i32,
+                    cy + (sn * r1) as i32,
+                    t,
+                    col,
+                );
+            }
+        }
+        // 3 关于（信息）
+        3 => {
+            cv.circle(cx as f64, cy as f64, (sz as f64) * 0.46, t, col, 1.0);
+            dot(cv, cx, y + sz / 3, (sz / 10).max(1), col);
+            line(cv, cx, y + sz / 2 + sz / 14, cx, y + sz - sz / 3, t, col);
+        }
+        // 4 显示器（屏）
+        4 => {
+            line(cv, x, y + sz / 5, x + sz, y + sz / 5, t, col);
+            line(cv, x, y + sz - sz / 3, x + sz, y + sz - sz / 3, t, col);
+            line(cv, x, y + sz / 5, x, y + sz - sz / 3, t, col);
+            line(cv, x + sz, y + sz / 5, x + sz, y + sz - sz / 3, t, col);
+            line(cv, cx, y + sz - sz / 3, cx, y + sz, t, col);
+        }
+        // 5 调色板（场景设置）
+        5 => {
+            cv.circle(cx as f64, cy as f64, (sz as f64) * 0.46, t, col, 1.0);
+            dot(cv, cx - sz / 5, cy - sz / 5, (sz / 9).max(1), col);
+            dot(cv, cx + sz / 5, cy - sz / 5, (sz / 9).max(1), col);
+            dot(cv, cx - sz / 5, cy + sz / 5, (sz / 9).max(1), col);
+        }
+        // 6 勾
+        6 => {
+            line(cv, x + sz / 6, cy, cx, y + sz - sz / 3, t, col);
+            line(cv, cx, y + sz - sz / 3, x + sz - sz / 6, y + sz / 4, t, col);
+        }
+        // 7 关闭（X）
+        7 => {
+            line(cv, x + sz / 5, y + sz / 5, x + sz - sz / 5, y + sz - sz / 5, t, col);
+            line(cv, x + sz - sz / 5, y + sz / 5, x + sz / 5, y + sz - sz / 5, t, col);
+        }
+        // 8 刷新
+        8 => {
+            cv.arc(cx as f64, cy as f64, (sz as f64) * 0.38, -2.4, 1.6, t, col, 1.0);
+            line(cv, cx + sz / 3, y + sz / 6, cx + sz / 3 + sz / 6, y + sz / 3, t, col);
+            line(cv, cx + sz / 3, y + sz / 6, cx + sz / 6, y + sz / 3 + sz / 10, t, col);
+        }
+        // 9 电源
+        9 => {
+            cv.arc(cx as f64, cy as f64, (sz as f64) * 0.38, -1.2, 4.34, t, col, 1.0);
+            line(cv, cx, y + sz / 8, cx, cy, t, col);
+        }
+        // 10 减号（最小化）
+        10 => {
+            line(cv, x + sz / 5, cy, x + sz - sz / 5, cy, t, col);
+        }
+        // 11 文件夹
+        _ => {
+            line(cv, x, y + sz / 4, x + sz / 2, y + sz / 4, t, col);
+            line(cv, x + sz / 2, y + sz / 4, x + sz / 2 + sz / 8, y + sz / 3, t, col);
+            line(cv, x, y + sz / 4, x, y + sz - sz / 5, t, col);
+            line(cv, x + sz, y + sz / 3, x + sz, y + sz - sz / 5, t, col);
+            line(cv, x, y + sz - sz / 5, x + sz, y + sz - sz / 5, t, col);
         }
     }
 }
 
-fn accent(a: &App) -> Col {
-    let k = {
-        let u = a.ui.lock().unwrap();
-        u.cfg.theme.clone()
-    };
-    crate::theme::get(&k).major
-}
+/* ---------------- 控件 ---------------- */
 
-fn chip(a: &mut App, r: Rect, t: &str, on: bool, cmd: Cmd, acc: Col) {
-    let hovered = a.hover == cmd;
-    let fillc = if on {
-        mix(ccard(), acc, 0.22)
-    } else if hovered {
-        ccardhover()
-    } else {
-        ccard()
+/// kind: 0 主按钮 1 次按钮 2 危险 3 软色
+#[inline(never)]
+fn button(a: &mut App, r: Rect, label: &str, kind: u8, cmd: Cmd, p: &Pal) {
+    let hov = a.hover == cmd;
+    let (fill, ln, tc) = match kind {
+        0 => (
+            if hov { mix(p.accd, p.acc, 0.30) } else { p.accd },
+            mix(p.acc, p.accd, 0.40),
+            [246, 250, 255],
+        ),
+        2 => (
+            if hov { mix(p.red, p.bg1, 0.10) } else { mix(p.red, p.bg1, 0.28) },
+            mix(p.red, p.bg1, 0.05),
+            [255, 238, 236],
+        ),
+        3 => (
+            if hov { mix(p.card2, p.acc, 0.18) } else { mix(p.card, p.acc, 0.10) },
+            mix(p.line, p.acc, 0.35),
+            p.txt,
+        ),
+        _ => (
+            if hov { p.card2 } else { p.card },
+            if hov { mix(p.line, p.txt, 0.22) } else { p.line },
+            p.txt,
+        ),
     };
-    let borderc = if on {
-        mix(acc, cborderc_bg(), 0.15)
-    } else if hovered {
-        mix(cborder(), ctext(), 0.18)
-    } else {
-        cborder()
-    };
-    card(&mut a.cv, r, fillc, borderc);
-    let px = if (r.r - r.l) < s(140) { 17 } else { 18 };
-    let cy = r.t + (r.b - r.t) / 2 - s(px) / 2 - s(1);
-    txt(
-        a,
-        (r.l + r.r) / 2,
-        cy,
-        t,
-        px,
-        if on { mix(acc, ctext(), 0.55) } else { ctext() },
-        Align::Center,
-        on,
-    );
+    cardr(&mut a.cv, r, fill, ln, s(9));
+    tcx(a, r, label, 14, tc, kind == 0);
     a.hits.push((r, cmd));
 }
 
-fn cborderc_bg() -> Col {
-    [10, 14, 21]
+fn toggle(a: &mut App, r: Rect, on: bool, cmd: Cmd, p: &Pal) {
+    // r 是整行可点区域，开关实际画在它垂直居中位置
+    let tw = s(46);
+    let th = s(24);
+    let tr = Rect::new(r.l, r.cy() - th / 2, r.l + tw, r.cy() + th / 2);
+    let track = if on { mix(p.acc, p.accd, 0.30) } else { mix(p.side, p.line, 0.55) };
+    rnd(&mut a.cv, tr, th / 2, if on { track } else { p.line }, 1.0);
+    rnd(&mut a.cv, tr.inset(s(1)), th / 2 - s(1), track, 1.0);
+    let kr = th / 2 - s(3);
+    let kx = if on { tr.r - s(3) - kr } else { tr.l + s(3) + kr };
+    dot(&mut a.cv, kx, tr.cy(), kr, if on { [255, 255, 255] } else { p.dim });
+    a.hits.push((r, cmd));
 }
 
-fn label(a: &mut App, x: i32, y: i32, t: &str, acc: Col) {
-    a.cv.rect(x, y + s(3), s(3), s(14), acc, 1.0);
-    txt(a, x + s(12), y, t, 15, cdim(), Align::Left, false);
+fn radio(a: &mut App, r: Rect, on: bool, label: &str, cmd: Cmd, p: &Pal) {
+    let rr = s(8);
+    let cx = r.l + rr;
+    let cy = r.cy();
+    a.cv.circle(cx as f64, cy as f64, rr as f64, s(2), if on { p.acc } else { p.line }, 1.0);
+    if on {
+        dot(&mut a.cv, cx, cy, rr - s(2), p.acc);
+    }
+    tlx(a, r.l + s(24), r, label, 13, if on { p.txt } else { p.dim }, false);
+    a.hits.push((r, cmd));
 }
 
-fn hex_label(a: &mut App, x: i32, y: i32, t: &str) {
-    txt(a, x, y, t, 13, mix(cdim(), cbg1(), 0.45), Align::Left, false);
-}
-
-fn paint(hwnd: Hwnd, hdc: Hdc) {
-    let a = app();
-    let mut pr = Rect::new(0, 0, 0, 0);
-    unsafe { GetClientRect(hwnd, &mut pr) };
-    let pw = pr.r.max(1);
-    let ph = pr.b.max(1);
-    a.pw = pw;
-    a.ph = ph;
-    if a.cv.w != pw || a.cv.h != ph {
-        a.cv = Canvas::new(pw, ph);
-    }
-    a.hits.clear();
-
-    let (cfg, status, online, cw, ch, bw, bh, coldbuf, boxbuf) = {
-        let u = a.ui.lock().unwrap();
-        (u.cfg.clone(), u.status.clone(), u.online, u.cw, u.ch, u.bw, u.bh, u.cold.clone(), u.boxf.clone())
-    };
-    let acc = crate::theme::get(&cfg.theme).major;
-
-    /* 背景：竖向渐变 + 顶部一层淡淡的光 */
-    grad(&mut a.cv, Rect::new(0, 0, pw, ph), cbg1(), cbg2(), 1.0);
-    a.cv.rect(0, 0, pw, s(120), mix(acc, cbg1(), 0.93), 1.0);
-
-    /* 顶栏 */
-    grad(&mut a.cv, Rect::new(0, 0, pw, s(78)), mix(cpanel(), acc, 0.06), cpanel(), 1.0);
-    a.cv.rect(0, s(77), pw, s(1), mix(cborder(), acc, 0.35), 1.0);
-    a.cv.rect(0, s(76), pw, s(2), acc, 0.35);
-
-    /* logo 方块 */
-    let lg = Rect::new(s(24), s(18), s(66), s(60));
-    rnd(&mut a.cv, lg, s(11), mix(ccard(), acc, 0.30), 1.0);
-    a.cv.rect(lg.l + s(7), lg.t + s(7), s(13), s(13), acc, 1.0);
-    a.cv.rect(lg.l + s(7), lg.t + s(25), s(28), s(10), mix(acc, ctext(), 0.35), 1.0);
-    txt(a, s(80), s(16), TITLE, 26, ctext(), Align::Left, true);
-    txt(a, s(82), s(48), "Rust 引擎 · 原生窗口 · 不占 GPU · 后台常驻", 13, cdim(), Align::Left, false);
-
-    /* 状态胶囊 */
-    let stw = s(300);
-    let sp_ = Rect::new(s(1076) - stw - s(148), s(22), s(1076) - s(148), s(56));
-    rnd(&mut a.cv, sp_, s(16), mix(ccard(), if online { cok() } else { cdim() }, 0.16), 1.0);
-    rnd(&mut a.cv, sp_, s(16), if online { mix(cok(), cbg1(), 0.55) } else { cborder() }, 1.0);
-    a.cv.disc(sp_.l as f64 + s(18) as f64, (sp_.t + (sp_.b - sp_.t) / 2) as f64, s(4) as f64, if online { cok() } else { cdim() }, 1.0);
-    let short = status.clone();
-    txt(a, sp_.l + s(30), sp_.t + s(9), &short, 13, if online { mix(cok(), ctext(), 0.5) } else { cdim() }, Align::Left, false);
-
-    /* 右上两个按钮：隐藏到后台 / 退出 */
-    let hid = Rect::new(s(1076) - s(140), s(22), s(1076) - s(74), s(56));
-    let hovh = a.hover == Cmd::Hide;
-    card(&mut a.cv, hid, if hovh { ccardhover() } else { ccard() }, cborder());
-    txt(a, (hid.l + hid.r) / 2, hid.t + s(7), "隐藏", 15, ctext(), Align::Center, false);
-    a.hits.push((hid, Cmd::Hide));
-
-    let q = Rect::new(s(1076) - s(66), s(22), s(1076), s(56));
-    let hovq = a.hover == Cmd::Quit;
-    card(&mut a.cv, q, if hovq { mix(ccard(), [200, 70, 80], 0.35) } else { ccard() }, if hovq { [200, 80, 90] } else { cborder() });
-    txt(a, (q.l + q.r) / 2, q.t + s(7), "退出", 15, ctext(), Align::Center, false);
-    a.hits.push((q, Cmd::Quit));
-
-    /* ---- 左栏 ---- */
-    label(a, s(24), s(94), "主题配色", acc);
-    let names = ["冰川蓝", "极光青", "熔岩橙", "赛博紫", "极简白"];
-    for i in 0..5 {
-        let x = s(24 + i as i32 * 108);
-        let r = Rect::new(x, s(116), x + s(100), s(160));
-        let on = cfg.theme == crate::theme::KEYS[i];
-        let hov = a.hover == Cmd::Theme(i);
-        card(
-            &mut a.cv,
-            r,
-            if on {
-                mix(ccard(), acc, 0.20)
-            } else if hov {
-                ccardhover()
-            } else {
-                ccard()
-            },
-            if on { acc } else { cborder() },
-        );
-        let th = crate::theme::get(crate::theme::KEYS[i]);
-        rnd(&mut a.cv, Rect::new(r.l + s(9), r.t + s(11), r.l + s(33), r.t + s(35)), s(6), th.bg, 1.0);
-        rnd(&mut a.cv, Rect::new(r.l + s(9), r.t + s(11), r.l + s(33), r.t + s(19)), s(3), th.major, 1.0);
-        txt(a, r.l + s(39), r.t + s(10), names[i], 15, ctext(), Align::Left, false);
-        a.hits.push((r, Cmd::Theme(i)));
-    }
-
-    label(a, s(24), s(176), "帧率（每块屏独立推送）", acc);
-    for (i, f) in [15u32, 30, 60].iter().enumerate() {
-        let x = s(24 + i as i32 * 96);
-        let r = Rect::new(x, s(198), x + s(84), s(240));
-        chip(a, r, &format!("{} fps", f), cfg.fps == *f, Cmd::Fps(*f), acc);
-    }
-
-    label(a, s(24), s(256), "冷头 480×480 版面", acc);
-    let colds: [(&'static str, &str); 4] = [("analog", "指针"), ("big", "大字"), ("gauge", "仪表"), ("media", "视频")];
-    for (i, (k, lb)) in colds.iter().enumerate() {
-        let x = s(24 + i as i32 * 134);
-        let r = Rect::new(x, s(278), x + s(122), s(322));
-        chip(a, r, lb, cfg.cold_scene.is_none() && cfg.cold == *k, Cmd::ColdP(k), acc);
-    }
-
-    label(
-        a,
-        s(24),
-        s(338),
-        &format!(
-            "机箱屏 960×360 版面（推屏前旋转 90°·{}）",
-            if cfg.panel_rotate == "ccw" { "逆时针" } else { "顺时针" }
-        ),
-        acc,
+fn dropdown(a: &mut App, r: Rect, value: &str, id: u8, opts: Vec<&'static str>, sel: usize, p: &Pal) {
+    let hov = a.hover == Cmd::Drop(id);
+    let open = a.open_drop == id;
+    cardr(
+        &mut a.cv,
+        r,
+        if open || hov { p.card2 } else { p.side },
+        if open { mix(p.line, p.acc, 0.45) } else { p.line },
+        s(8),
     );
-    let panels: [(&'static str, &str); 4] = [("monitor", "监控"), ("clock", "时钟"), ("graph", "曲线"), ("media", "图片")];
-    for (i, (k, lb)) in panels.iter().enumerate() {
-        let x = s(24 + i as i32 * 134);
-        let r = Rect::new(x, s(360), x + s(122), s(404));
-        chip(a, r, lb, cfg.panel_scene.is_none() && cfg.panel == *k, Cmd::PanelP(k), acc);
-    }
-
-    label(a, s(24), s(420), "换成自己的素材（图片 / 视频整屏替换）", acc);
-    let cold_on = cfg.cold_fit != "contain";
-    let box_on = cfg.box_fit != "contain";
-    let picks: [(Cmd, String, i32, i32, bool); 6] = [
-        (Cmd::PickColdImg, "冷头 · 换图片".into(), 0, 0, false),
-        (Cmd::PickColdVid, "冷头 · 换视频".into(), 1, 0, false),
-        (
-            Cmd::FitCold,
-            if cold_on { "冷头：铺满裁切".into() } else { "冷头：自适应".into() },
-            2,
-            0,
-            cold_on,
-        ),
-        (Cmd::PickBoxImg, "机箱屏 · 换图片".into(), 0, 1, false),
-        (Cmd::PickBoxVid, "机箱屏 · 换视频".into(), 1, 1, false),
-        (
-            Cmd::FitBox,
-            if box_on { "机箱屏：铺满裁切".into() } else { "机箱屏：自适应".into() },
-            2,
-            1,
-            box_on,
-        ),
-    ];
-    for (cmd, lb, cx, cy, on) in picks {
-        let x = s(24 + cx * 178);
-        let y = s(442 + cy * 56);
-        let r = Rect::new(x, y, x + s(170), y + s(46));
-        chip(a, r, &lb, on, cmd, acc);
-    }
-
-    let acts: [(Cmd, &str, i32); 4] = [
-        (Cmd::Restart, "重启推流", 0),
-        (Cmd::OpenDir, "打开目录", 1),
-        (Cmd::Reset, "恢复默认", 2),
-        (Cmd::Rot, "翻转方向", 3),
-    ];
-    for (cmd, lb, i) in acts {
-        let x = s(24 + i * 138);
-        let r = Rect::new(x, s(556), x + s(128), s(600));
-        chip(a, r, lb, false, cmd, acc);
-    }
-
-    hex_label(
-        a,
-        s(24),
-        s(614),
-        "点 X 只是收起窗口，推流照旧；再点桌面图标就能叫回来。要真退出按右上角「退出」。",
-    );
-    hex_label(
-        a,
-        s(24),
-        s(638),
-        "改完立即生效，屏上 1~2 秒刷新；素材直接用任意目录里的文件，不复制、不转码。",
-    );
-
-    /* ---- 右栏：预览 ---- */
-    let cp = Rect::new(s(596), s(88), s(1076), s(300));
-    card(&mut a.cv, cp, mix(cpanel(), ccard(), 0.5), cborder());
-    txt(a, cp.l + s(18), cp.t + s(12), "冷头实时预览", 15, ctext(), Align::Left, true);
-    txt(a, cp.l + s(130), cp.t + s(14), "480 × 480", 12, cdim(), Align::Left, false);
-    let cr = Rect::new(cp.l + s(18), cp.t + s(38), cp.l + s(178), cp.t + s(198));
-    rnd(&mut a.cv, cr, s(8), canvas::c(0, 0, 0), 1.0);
-    blit(&mut a.cv, &coldbuf, cw as i32, ch as i32, Rect::new(cr.l + s(1), cr.t + s(1), cr.r - s(1), cr.b - s(1)));
-    let x0 = cr.r + s(24);
-    txt(a, x0, cp.t + s(44), &format!("{} fps", cfg.fps), 22, mix(acc, ctext(), 0.35), Align::Left, true);
-    txt(a, x0, cp.t + s(76), "每块屏独立推送", 13, cdim(), Align::Left, false);
-    txt(
-        a,
-        x0,
-        cp.t + s(108),
-        if cold_on { "画面：铺满裁切" } else { "画面：自适应" },
-        15,
-        ctext(),
-        Align::Left,
-        false,
-    );
-    txt(
-        a,
-        x0,
-        cp.t + s(134),
-        if cfg.panel_rotate == "ccw" { "机箱屏旋转：逆时针" } else { "机箱屏旋转：顺时针" },
-        15,
-        cdim(),
-        Align::Left,
-        false,
-    );
-    if !online {
-        txt(a, x0, cp.t + s(166), "等待设备…", 13, cdim(), Align::Left, false);
-    }
-
-    let bp = Rect::new(s(596), s(310), s(1076), s(520));
-    card(&mut a.cv, bp, mix(cpanel(), ccard(), 0.5), cborder());
-    txt(a, bp.l + s(18), bp.t + s(12), "机箱屏实时预览", 15, ctext(), Align::Left, true);
-    txt(a, bp.l + s(150), bp.t + s(14), "960 × 360", 12, cdim(), Align::Left, false);
-    let br = Rect::new(bp.l + s(18), bp.t + s(38), bp.r - s(18), bp.b - s(14));
-    rnd(&mut a.cv, br, s(8), canvas::c(0, 0, 0), 1.0);
-    blit(&mut a.cv, &boxbuf, bw as i32, bh as i32, Rect::new(br.l + s(1), br.t + s(1), br.r - s(1), br.b - s(1)));
-
-    let hp = Rect::new(s(596), s(530), s(1076), s(648));
-    card(&mut a.cv, hp, mix(mix(cpanel(), acc, 0.10), ccard(), 0.5), mix(cborder(), acc, 0.25));
-    txt(a, hp.l + s(18), hp.t + s(12), "怎么改", 15, mix(accent(a), ctext(), 0.4), Align::Left, true);
-    let tips = [
-        "· 左边点版面直接换，换图 / 换视频用下面按钮",
-        "· 机箱屏按横屏 960×360 出图，推屏前自动旋转 90°",
-        "· 要加字段、改字号位置，直接跟我说一句",
-    ];
-    for (i, t) in tips.iter().enumerate() {
-        txt(a, hp.l + s(18), hp.t + s(38) + s(20) * i as i32, t, 13, cdim(), Align::Left, false);
-    }
-
-    /* 一次贴到窗口 */
-    let bi = BitmapInfo {
-        hdr: BmiHeader {
-            size: std::mem::size_of::<BmiHeader>() as u32,
-            w: pw,
-            h: -ph,
-            planes: 1,
-            bits: 32,
-            comp: 0,
-            size_image: (pw * ph * 4) as u32,
-            xppm: 0,
-            yppm: 0,
-            used: 0,
-            important: 0,
-        },
-        colors: [0],
-    };
-    unsafe {
-        StretchDIBits(hdc, 0, 0, pw, ph, 0, 0, pw, ph, a.cv.buf.as_ptr() as *const c_void, &bi, 0, 0x00CC_0020);
-    }
+    tlx(a, r.l + s(12), r, value, 13, p.txt, false);
+    // 小三角
+    let (cx, cy) = (r.r - s(14), r.cy());
+    line(&mut a.cv, cx - s(4), cy - s(2), cx, cy + s(3), s(2), p.dim);
+    line(&mut a.cv, cx, cy + s(3), cx + s(4), cy - s(2), s(2), p.dim);
+    a.hits.push((r, Cmd::Drop(id)));
+    a.drops.push((r, id, opts, sel));
 }
 
-fn json_escape(p: &str) -> String {
-    p.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn scene_json(kind: &str, cold: bool, path: &str) -> String {
-    let p = json_escape(path);
-    if cold {
-        format!(
-            "{{\"w\":480,\"h\":480,\"bg\":\"black\",\"items\":[{{\"type\":\"{k}\",\"x\":0,\"y\":0,\"w\":480,\"h\":480,\"path\":\"{p}\",\"fit\":\"cover\"}},{{\"type\":\"rect\",\"x\":0,\"y\":260,\"w\":480,\"h\":220,\"color\":\"black\",\"alpha\":0.38}},{{\"type\":\"text\",\"x\":240,\"y\":292,\"text\":\"{{hh}}:{{mm}}\",\"color\":\"white\",\"align\":\"center\",\"px\":72,\"bold\":true}},{{\"type\":\"text\",\"x\":240,\"y\":404,\"text\":\"CPU {{cpu}}%  {{cpu_temp}}   GPU {{gpu_util}}%  {{gpu_temp}}\",\"color\":\"white\",\"align\":\"center\",\"px\":22}}]}}",
-            k = kind,
-            p = p
-        )
-    } else {
-        format!(
-            "{{\"w\":960,\"h\":360,\"bg\":\"bg\",\"items\":[{{\"type\":\"{k}\",\"x\":0,\"y\":0,\"w\":430,\"h\":360,\"path\":\"{p}\",\"fit\":\"cover\"}},{{\"type\":\"rect\",\"x\":360,\"y\":0,\"w\":600,\"h\":360,\"color\":\"black\",\"alpha\":0.55}},{{\"type\":\"text\",\"x\":470,\"y\":26,\"text\":\"{{time}}\",\"color\":\"white\",\"align\":\"left\",\"px\":64,\"bold\":true}},{{\"type\":\"text\",\"x\":470,\"y\":112,\"text\":\"{{date}}\",\"color\":\"dim\",\"align\":\"left\",\"px\":20}},{{\"type\":\"text\",\"x\":470,\"y\":170,\"text\":\"CPU {{cpu}}%\",\"color\":\"cpu\",\"align\":\"left\",\"px\":22}},{{\"type\":\"text\",\"x\":470,\"y\":216,\"text\":\"GPU {{gpu_util}}%\",\"color\":\"gpu\",\"align\":\"left\",\"px\":22}},{{\"type\":\"text\",\"x\":470,\"y\":262,\"text\":\"内存 {{ram}}%\",\"color\":\"ram\",\"align\":\"left\",\"px\":22}},{{\"type\":\"text\",\"x\":470,\"y\":308,\"text\":\"{{cpu_temp}}   {{gpu_temp}}\",\"color\":\"dim\",\"align\":\"left\",\"px\":18}}]}}",
-            k = kind,
-            p = p
-        )
-    }
-}
-
-fn pick_file(hwnd: Hwnd, video: bool) -> Option<String> {
-    let mut buf = [0u16; 1024];
-    let filter: Vec<u16> = if video {
-        wide("视频 (*.mp4;*.mkv;*.webm)\0*.mp4;*.mkv;*.webm\0所有文件\0*.*\0")
-    } else {
-        wide("图片 (*.png;*.jpg;*.jpeg;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.bmp;*.gif\0所有文件\0*.*\0")
-    };
-    let title = wide(if video { "选择视频文件" } else { "选择图片文件" });
-    let mut ofn = OpenFileNameW {
-        size: std::mem::size_of::<OpenFileNameW>() as u32,
-        owner: hwnd,
-        inst: 0,
-        filter: filter.as_ptr(),
-        cust_filter: std::ptr::null_mut(),
-        max_cust: 0,
-        filter_index: 1,
-        file: buf.as_mut_ptr(),
-        max_file: buf.len() as u32,
-        file_title: std::ptr::null_mut(),
-        max_title: 0,
-        init_dir: std::ptr::null(),
-        title: title.as_ptr(),
-        flags: 0x0000_1800 | 0x0008_0000,
-        file_offset: 0,
-        file_ext: 0,
-        def_ext: std::ptr::null(),
-        cust_data: 0,
-        hook: 0,
-        template: std::ptr::null(),
-        reserved: std::ptr::null_mut(),
-        reserved2: 0,
-        flags_ex: 0,
-    };
-    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
-    if ok == 0 {
-        return None;
-    }
-    let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
-    Some(String::from_utf16_lossy(&buf[..n]))
-}
-
-fn hit_test(a: &App, x: i32, y: i32) -> Cmd {
-    for (r, c) in a.hits.iter() {
-        if r.has(x, y) {
-            return *c;
-        }
-    }
-    Cmd::None
-}
-
-fn on_click(hwnd: Hwnd, px: i32, py: i32) {
-    let a = app();
-    let hit = hit_test(a, px, py);
-    if hit == Cmd::None {
+/// 展开的下拉列表：整页画完后再叠上去，保证在最上层
+#[inline(never)]
+fn drop_overlay(a: &mut App, p: &Pal) {
+    let od = a.open_drop;
+    if od == 255 {
         return;
     }
-    let dir = {
-        let u = a.ui.lock().unwrap();
-        u.cfg_path.parent().unwrap().to_path_buf()
+    let mut found: Option<(Rect, Vec<&'static str>, usize)> = None;
+    for (r, id, opts, sel) in a.drops.iter() {
+        if *id == od {
+            found = Some((*r, opts.clone(), *sel));
+        }
+    }
+    let (anchor, opts, sel) = match found {
+        Some(v) => v,
+        None => return,
     };
-    match hit {
-        Cmd::Hide => unsafe {
-            ShowWindow(hwnd, 0);
-        },
-        Cmd::Quit => unsafe {
-            tray_remove(a);
-            DestroyWindow(hwnd);
-        },
-        Cmd::OpenDir => unsafe {
-            let op = wide("open");
-            let p = wide(&dir.to_string_lossy());
-            ShellExecuteW(hwnd, op.as_ptr(), p.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
-        },
-        Cmd::Restart => {
-            a.ui.lock().unwrap().restart_requested = true;
+    let row_h = s(34);
+    let wpad = s(8);
+    let h = row_h * opts.len() as i32 + wpad * 2;
+    let lw = (anchor.w().max(s(176))).max(s(120));
+    let list = Rect::new(anchor.l, anchor.b + s(4), anchor.l + lw, anchor.b + s(4) + h);
+    // 投影
+    rnd(&mut a.cv, Rect::new(list.l + s(4), list.t + s(5), list.r + s(4), list.b + s(5)), s(10), [0, 0, 0], 0.45);
+    cardr(&mut a.cv, list, p.card2, mix(p.line, p.acc, 0.35), s(10));
+    for (i, o) in opts.iter().enumerate() {
+        let ir = Rect::new(
+            list.l + s(4),
+            list.t + wpad + row_h * i as i32,
+            list.r - s(4),
+            list.t + wpad + row_h * (i as i32 + 1),
+        );
+        let on = i == sel;
+        let hov = a.hover == Cmd::Pick(od, i as u8);
+        if on || hov {
+            rnd(&mut a.cv, ir, s(6), if on { mix(p.card2, p.acc, 0.22) } else { mix(p.card2, p.txt, 0.07) }, 1.0);
         }
-        Cmd::PickColdImg | Cmd::PickColdVid | Cmd::PickBoxImg | Cmd::PickBoxVid => {
-            let video = hit == Cmd::PickColdVid || hit == Cmd::PickBoxVid;
-            let cold = hit == Cmd::PickColdImg || hit == Cmd::PickColdVid;
-            if let Some(path) = pick_file(hwnd, video) {
-                let js = scene_json(if video { "video" } else { "image" }, cold, &path);
-                let mut u = a.ui.lock().unwrap();
-                if cold {
-                    u.cfg.cold_scene = Some(js);
-                } else {
-                    u.cfg.panel_scene = Some(js);
-                }
-                u.cfg.save(&u.cfg_path);
-            }
+        tlx(a, ir.l + s(10), ir, o, 13, if on { mix(p.acc, p.txt, 0.55) } else { p.txt }, on);
+        if on {
+            icon(&mut a.cv, ir.r - s(22), ir.cy() - s(7), s(14), 6, p.acc);
         }
-        _ => {
-            let mut u = a.ui.lock().unwrap();
-            match hit {
-                Cmd::Theme(i) => u.cfg.theme = crate::theme::KEYS[i].to_string(),
-                Cmd::Fps(f) => u.cfg.fps = f,
-                Cmd::ColdP(k) => {
-                    u.cfg.cold = k.to_string();
-                    u.cfg.cold_scene = None;
-                }
-                Cmd::PanelP(k) => {
-                    u.cfg.panel = k.to_string();
-                    u.cfg.panel_scene = None;
-                }
-                Cmd::FitCold => {
-                    u.cfg.cold_fit = if u.cfg.cold_fit == "cover" { "contain".into() } else { "cover".into() };
-                }
-                Cmd::FitBox => {
-                    u.cfg.box_fit = if u.cfg.box_fit == "cover" { "contain".into() } else { "cover".into() };
-                }
-                Cmd::Rot => {
-                    u.cfg.panel_rotate = if u.cfg.panel_rotate == "ccw" { "cw".into() } else { "ccw".into() };
-                }
-                Cmd::Reset => {
-                    u.cfg.cold = "analog".into();
-                    u.cfg.panel = "monitor".into();
-                    u.cfg.cold_scene = None;
-                    u.cfg.panel_scene = None;
-                }
-                _ => {}
-            }
-            u.cfg.save(&u.cfg_path);
-        }
+        a.hits.push((ir, Cmd::Pick(od, i as u8)));
     }
 }
 
-/* ---------- 托盘 ---------- */
-const WM_TRAY: u32 = 0x8001;
-
-fn tray_add(a: &App) {
-    if a.hicon == 0 {
+/// 缩略图：等比铺进圆角框
+#[inline(never)]
+fn thumb(a: &mut App, r: Rect, src: &[u8], sw: i32, sh: i32, rad: i32, cover: bool) {
+    if sw <= 0 || sh <= 0 || src.len() < (sw as usize * sh as usize * 4) {
+        rnd(&mut a.cv, r, rad, [0, 0, 0], 1.0);
         return;
     }
-    let mut nid = NotifyIconDataW {
-        cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
-        hwnd: a.hwnd,
-        uid: 1,
-        flags: 0x1 | 0x2 | 0x4,
-        callback: WM_TRAY,
-        hicon: a.hicon,
-        tip: [0; 128],
-        state: 0,
-        state_mask: 0,
-        info: [0; 256],
-        timeout_or_version: 0,
-        info_title: [0; 64],
-        info_flags: 0,
-        guid: [0; 16],
-        balloon_icon: 0,
+    blit_fit(&mut a.cv, src, sw, sh, r, rad, cover);
+}
+
+fn in_round(px: i32, py: i32, w: i32, h: i32, rad: i32) -> bool {
+    let r = rad.max(0);
+    if r == 0 {
+        return true;
+    }
+    let cx = if px < r {
+        r
+    } else if px >= w - r {
+        w - 1 - r
+    } else {
+        return true;
     };
-    let tip = wide("VK 双屏控制台 · 双击打开");
-    for i in 0..tip.len().min(127) {
-        nid.tip[i] = tip[i];
-    }
-    unsafe {
-        Shell_NotifyIconW(0, &mut nid);
-    }
-}
-
-fn tray_remove(a: &App) {
-    let mut nid = NotifyIconDataW {
-        cb_size: std::mem::size_of::<NotifyIconDataW>() as u32,
-        hwnd: a.hwnd,
-        uid: 1,
-        flags: 0,
-        callback: 0,
-        hicon: 0,
-        tip: [0; 128],
-        state: 0,
-        state_mask: 0,
-        info: [0; 256],
-        timeout_or_version: 0,
-        info_title: [0; 64],
-        info_flags: 0,
-        guid: [0; 16],
-        balloon_icon: 0,
+    let cy = if py < r {
+        r
+    } else if py >= h - r {
+        h - 1 - r
+    } else {
+        return true;
     };
-    unsafe {
-        Shell_NotifyIconW(2, &mut nid);
+    let dx = (px - cx) as f64;
+    let dy = (py - cy) as f64;
+    dx * dx + dy * dy <= (r as f64) * (r as f64)
+}
+
+/// 把 src 等比塞进 r：cover=铺满裁切，false=完整显示（留黑边）
+#[inline(never)]
+fn blit_fit(dst: &mut Canvas, src: &[u8], sw: i32, sh: i32, r: Rect, rad: i32, cover: bool) {
+    let (dw, dh) = (r.w(), r.h());
+    if dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0 || src.len() < (sw as usize * sh as usize * 4) {
+        return;
+    }
+    if !cover {
+        rnd(dst, r, rad, [6, 8, 12], 1.0);
+    }
+    let (vis_w, vis_h) = if cover {
+        let sc = (dw as f64 / sw as f64).max(dh as f64 / sh as f64);
+        ((dw as f64 / sc).min(sw as f64), (dh as f64 / sc).min(sh as f64))
+    } else {
+        let sc = (dw as f64 / sw as f64).min(dh as f64 / sh as f64);
+        (sw as f64 * sc, sh as f64 * sc)
+    };
+    // cover：画面铺满整个 r，源图裁一块；contain：画面缩到 r 里居中，源图整张
+    let (draw_w, draw_h, src_w, src_h) = if cover {
+        (dw, dh, vis_w, vis_h)
+    } else {
+        ((vis_w as i32).max(1), (vis_h as i32).max(1), sw as f64, sh as f64)
+    };
+    let ox = r.l + (dw - draw_w) / 2;
+    let oy = r.t + (dh - draw_h) / 2;
+    let sx0 = (sw as f64 - src_w) / 2.0;
+    let sy0 = (sh as f64 - src_h) / 2.0;
+    for y in 0..draw_h {
+        for x in 0..draw_w {
+            if !in_round(x, y, draw_w, draw_h, rad) {
+                continue;
+            }
+            let sx = (sx0 + x as f64 * src_w / draw_w as f64) as i32;
+            let sy = (sy0 + y as f64 * src_h / draw_h as f64) as i32;
+            let sx = sx.clamp(0, sw - 1);
+            let sy = sy.clamp(0, sh - 1);
+            let si = ((sy as i64 * sw as i64 + sx as i64) * 4) as usize;
+            if si + 3 >= src.len() {
+                continue;
+            }
+            dst.px(ox + x, oy + y, [src[si + 2] as i32, src[si + 1] as i32, src[si] as i32], 1.0);
+        }
     }
 }
 
-extern "system" fn wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isize {
-    match msg {
-        0x000F => {
-            let mut ps = PaintStruct { hdc: 0, f_erase: 0, rc: Rect::new(0, 0, 0, 0), f_inc: 0, rg: [0; 4] };
-            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            paint(hwnd, hdc);
-            unsafe { EndPaint(hwnd, &ps) };
-            0
-        }
-        0x0014 => 1,
-        0x0113 => {
-            unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
-            0
-        }
-        0x0200 => {
-            let a = app();
-            let x = (l & 0xffff) as i32;
-            let y = ((l >> 16) & 0xffff) as i32;
-            let h = hit_test(a, x, y);
-            if h != a.hover {
-                a.hover = h;
-                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
-            }
-            0
-        }
-        0x0202 => {
-            let x = (l & 0xffff) as i32;
-            let y = ((l >> 16) & 0xffff) as i32;
-            on_click(hwnd, x, y);
-            0
-        }
-        WM_TRAY => {
-            let ev = l as u32 & 0xffff;
-            if ev == 0x0202 || ev == 0x0203 {
-                unsafe {
-                    ShowWindow(hwnd, 9);
-                    SetForegroundWindow(hwnd);
-                }
-            }
-            0
-        }
-        // 点 X：只收起窗口进托盘，推流继续
-        0x0010 => {
-            unsafe {
-                ShowWindow(hwnd, 0);
-            }
-            let a = app();
-            tray_add(a);
-            0
-        }
-        0x0002 => {
-            unsafe { PostQuitMessage(0) };
-            0
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+/* ---------------- 文案常量 ---------------- */
+
+const COLD_KEYS: [&str; 4] = ["analog", "big", "gauge", "media"];
+const COLD_OPTS: [&str; 4] = ["模拟指针", "大字时钟", "仪表盘", "图片 / 视频"];
+const BOX_KEYS: [&str; 4] = ["monitor", "clock", "graph", "media"];
+const BOX_OPTS: [&str; 4] = ["显示监控", "时钟", "曲线", "图片 / 视频"];
+const FPS_OPTS: [&str; 3] = ["15 FPS", "30 FPS", "60 FPS"];
+
+fn idx_of(keys: &[&str], v: &str) -> usize {
+    keys.iter().position(|k| *k == v).unwrap_or(0)
+}
+
+fn fmt_up(secs: u64) -> String {
+    let d = secs / 86400;
+    let h = (secs % 86400) / 3600;
+    let m = (secs % 3600) / 60;
+    if d > 0 {
+        format!("{} 天 {} 小时 {} 分钟", d, h, m)
+    } else if h > 0 {
+        format!("{} 小时 {} 分钟", h, m)
+    } else {
+        format!("{} 分钟", m)
     }
 }
 
-pub fn run(ui: Arc<Mutex<UiData>>) {
-    let dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|x| x.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    unsafe {
-        let dpi = GetDpiForSystem() as f64;
-        let mut sc = if dpi > 0.0 { dpi / 96.0 } else { 1.0 } as f32;
-        let sw = GetSystemMetrics(0) as f64;
-        let sh = GetSystemMetrics(1) as f64;
-        let fit = ((sh - 140.0) / H as f64).min((sw - 80.0) / W as f64) as f32;
-        if sc > fit {
-            sc = fit;
-        }
-        if sc < 1.0 {
-            sc = 1.0;
-        }
-        let pw = (W as f32 * sc) as i32;
-        let ph = (H as f32 * sc) as i32;
-
-        let ico_path = wide(&dir.join("app.ico").to_string_lossy());
-        let hicon = LoadImageW(0, ico_path.as_ptr(), 1, 0, 0, 0x10 | 0x40);
-
-        let a = Box::new(App {
-            ui,
-            hits: Vec::new(),
-            cv: Canvas::new(pw, ph),
-            assets: Assets::new(dir.clone(), false),
-            scale: sc,
-            pw,
-            ph,
-            hover: Cmd::None,
-            hwnd: 0,
-            hicon,
-        });
-        APP = Box::into_raw(a);
-        SCALE = sc;
-
-        let inst = GetModuleHandleW(std::ptr::null());
-        let cls_name = wide("VKPanelWnd4");
-        let wc = WndClassW {
-            style: 3,
-            wndproc: wndproc as usize,
-            cls_extra: 0,
-            wnd_extra: 0,
-            hinst: inst,
-            icon: hicon,
-            cursor: LoadCursorW(0, 32512 as *const u16),
-            bkgnd: 0,
-            menu: std::ptr::null(),
-            name: cls_name.as_ptr(),
-        };
-        RegisterClassW(&wc);
-        let title = wide(TITLE);
-        let hwnd = CreateWindowExW(
-            0,
-            cls_name.as_ptr(),
-            title.as_ptr(),
-            0x00CA_0000 | 0x1000_0000,
-            (sw as i32 - pw) / 2,
-            ((sh as i32 - ph) / 2).max(20),
-            pw,
-            ph,
-            0,
-            0,
-            inst,
-            std::ptr::null_mut(),
-        );
-        app().hwnd = hwnd;
-        if hicon != 0 {
-            SendMessageW(hwnd, 0x0080, 1, hicon); // WM_SETICON big
-            SendMessageW(hwnd, 0x0080, 0, hicon); // WM_SETICON small
-        }
-        ShowWindow(hwnd, 5);
-        UpdateWindow(hwnd);
-        SetTimer(hwnd, 1, 300, 0);
-        let mut m = Msg { hwnd: 0, message: 0, w: 0, l: 0, time: 0, x: 0, y: 0, priv_: 0 };
-        while GetMessageW(&mut m, 0, 0, 0) > 0 {
-            TranslateMessage(&m);
-            DispatchMessageW(&m);
-        }
+fn proc_mem_mb() -> u32 {
+    #[repr(C)]
+    struct Pmc {
+        cb: u32,
+        faults: u32,
+        peak_ws: usize,
+        ws: usize,
+        quota_peak_paged: usize,
+        quota_paged: usize,
+        quota_peak_np: usize,
+        quota_np: usize,
+        pagefile: usize,
+        peak_pagefile: usize,
     }
+    extern "system" {
+        fn K32GetProcessMemoryInfo(h: isize, c: *mut Pmc, cb: u32) -> i32;
+        fn GetCurrentProcess() -> isize;
+    }
+    let mut c = Pmc {
+        cb: std::mem::size_of::<Pmc>() as u32,
+        faults: 0,
+        peak_ws: 0,
+        ws: 0,
+        quota_peak_paged: 0,
+        quota_paged: 0,
+        quota_peak_np: 0,
+        quota_np: 0,
+        pagefile: 0,
+        peak_pagefile: 0,
+    };
+    let cb = c.cb;
+    unsafe {
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, cb);
+    }
+    (c.ws / 1_048_576) as u32
+}
+
+/* ---------------- 页面 ---------------- */
+
+struct Ctx {
+    online: bool,
+    devices: u32,
+    cw: i32,
+    ch: i32,
+    bw: i32,
+    bh: i32,
+    frames: u64,
+    fps: u32,
+    fails: u64,
+    up: u64,
+    cpu: i32,
+    running: bool,
+}
+
+#[inline(never)]
+fn sidebar(a: &mut App, p: &Pal) {
+    let sb = Rect::new(0, 0, s(SIDE_W), s(H));
+    a.cv.rect(sb.l, sb.t, sb.w(), sb.h(), p.side, 1.0);
+    a.cv.rect(sb.r - s(1), sb.t, s(1), sb.h(), p.line, 1.0);
+
+    let items: [(&str, u8); 4] = [("主页", 0), ("场景", 1), ("设置", 2), ("关于", 3)];
+    for (i, (lb, kind)) in items.iter().enumerate() {
+        let y = TOP_H + 12 + (i as i32) * 92;
+        let r = R(8, y, SIDE_W - 8, y + 84);
+        let on = a.page == i as u8;
+        let hov = a.hover == Cmd::Nav(i as u8);
+        if on {
+            rnd(&mut a.cv, r, s(12), mix(p.card, p.acc, 0.16), 1.0);
+            a.cv.rect(r.l, r.t + s(16), s(3), r.h() - s(32), p.acc, 1.0);
+        } else if hov {
+            rnd(&mut a.cv, r, s(12), mix(p.side, p.txt, 0.05), 1.0);
+        }
+        let ic = if on { p.acc } else { p.dim };
+        icon(&mut a.cv, r.cx() - s(11), r.t + s(14), s(22), *kind, ic);
+        let ty = r.t + s(46);
+        let lab = Rect::new(r.l, ty, r.r, ty + s(24));
+        tcx(a, lab, lb, 13, if on { p.txt } else { p.dim }, on);
+        a.hits.push((r, Cmd::Nav(i as u8)));
+    }
+}
+
+#[inline(never)]
+fn topbar(a: &mut App, p: &Pal) {
+    let tb = Rect::new(0, 0, s(W), s(TOP_H));
+    grad_v(&mut a.cv, tb, mix(p.side, p.acc, 0.06), p.side, 1.0);
+    a.cv.rect(0, s(TOP_H - 1), s(W), s(1), p.line, 1.0);
+
+    // logo 方块
+    let lg = R(24, 14, 54, 44);
+    rnd(&mut a.cv, lg, s(9), mix(p.card2, p.acc, 0.30), 1.0);
+    icon(&mut a.cv, lg.l + s(6), lg.t + s(6), s(18), 4, p.acc);
+
+    let r1 = R(66, 8, 600, 36);
+    tlx(a, r1.l, r1, "VK 双屏控制台", 17, p.txt, true);
+    let r2 = R(66, 30, 600, 52);
+    tlx(a, r2.l, r2, &format!("v{} · Rust 引擎 · 后台常驼 · 不占 GPU", env!("CARGO_PKG_VERSION")), 12, p.dim2, false);
+}
+
+#[inline(never)]
+fn statusbar(a: &mut App, p: &Pal, c: &Ctx) {
+    let sb = Rect::new(s(SIDE_W), s(H - BOT_H), s(W), s(H));
+    a.cv.rect(sb.l, sb.t, sb.w(), sb.h(), mix(p.side, p.bg1, 0.4), 1.0);
+    a.cv.rect(sb.l, sb.t, sb.w(), s(1), p.line, 1.0);
+
+    let good = c.online && c.devices >= 2 && c.running;
+    let col = if good { p.ok } else if !c.running { p.dim } else { [230, 180, 90] };
+    let label = if !c.running {
+        "已暂停推流"
+    } else if !c.online {
+        "正在连接设备…"
+    } else if c.devices < 2 {
+        "部分设备未连接"
+    } else {
+        "运行正常"
+    };
+    let cy = sb.cy();
+    dot(&mut a.cv, s(SIDE_W + 26), cy, s(9), col);
+    icon(&mut a.cv, s(SIDE_W + 20), cy - s(6), s(12), 6, [10, 14, 20]);
+    let lr = Rect::new(s(SIDE_W + 42), sb.t, s(SIDE_W + 150), sb.b);
+    tlx(a, lr.l, lr, label, 14, if good { mix(p.ok, p.txt, 0.35) } else { col }, true);
+
+    let seps = [
+        (190, format!("运行时长  {}", fmt_up(c.up))),
+        (400, format!("渲染帧率  {} FPS", c.fps)),
+        (555, format!("CPU 占用  {}%", c.cpu)),
+        (680, format!("内存 {} MB", a.mem_mb)),
+    ];
+    for (x, t) in seps.iter() {
+        let r = Rect::new(s(SIDE_W + *x), sb.t, s(SIDE_W + *x + 180), sb.b);
+        tlx(a, r.l, r, t, 13, p.dim, false);
+    }
+    for x in [180, 390, 545, 670] {
+        a.cv.rect(s(SIDE_W + x), sb.t + s(20), s(1), s(20), p.line, 1.0);
+    }
+
+    // 右侧三个按钮
+    let by = sb.cy() - s(19);
+    let bw = s(88);
+    let bh = s(38);
+    let x3 = s(W - 16) - bw;
+    let x2 = x3 - s(10) - bw;
+    let x1 = x2 - s(10) - bw;
+    button(a, Rect::new(x1, by, x1 + bw, by + bh), "重启", 0, Cmd::Restart, p);
+    button(a, Rect::new(x2, by, x2 + bw, by + bh), "最小化", 1, Cmd::Min, p);
+    button(a, Rect::new(x3, by, x3 + bw, by + bh), "退出", 2, Cmd::Quit, p);
+}
+
+#[inline(never)]
+fn device_card(
+    a: &mut App,
+    p: &Pal,
+    r: Rect,
+    name: &str,
+    res: &str,
+    online: bool,
+    is_cold: bool,
+    c: &Ctx,
+) {
+    card(&mut a.cv, r, p.card, p.line);
+    // 标题行
+    let head = Rect::new(r.l + s(16), r.t + s(10), r.r - s(16), r.t + s(40));
+    icon(&mut a.cv, head.l, head.cy() - s(8), s(16), 4, p.acc);
+    let nm = Rect::new(head.l + s(24), head.t, head.l + s(300), head.b);
+    tlx(a, nm.l, nm, name, 14, p.txt, true);
+    let rs = Rect::new(nm.l + s(24) + s(name.chars().count() as i32) * s(15), head.t, head.r, head.b);
+    tlx(a, rs.l, rs, res, 12, p.dim2, false);
+
+    let (dotc, st) = if online { (p.ok, "已连接") } else { (p.dim, "未检测到") };
+    let sw = s(70);
+    let st_r = Rect::new(head.r - sw, head.t, head.r, head.b);
+    dot(&mut a.cv, st_r.r - s(52), st_r.cy(), s(4), dotc);
+    tlx(a, st_r.r - s(42), st_r, st, 12, if online { mix(p.ok, p.txt, 0.3) } else { p.dim2 }, false);
+
+    // 预览
+    let body = Rect::new(r.l + s(16), r.t + s(46), r.r - s(16), r.b - s(16));
+    if is_cold {
+        let side = body.h().min(s(196));
+        let pr = Rect::new(body.l, body.t + (body.h() - side) / 2, body.l + side, body.t + (body.h() - side) / 2 + side);
+        rnd(&mut a.cv, pr.inset(s(1)), s(10), [0, 0, 0], 1.0);
+        if c.cw > 0 && c.ch > 0 {
+            thumb(a, pr, &a.cold_tmp.clone(), c.cw, c.ch, s(10), true);
+        } else {
+            let mid = Rect::new(pr.l, pr.cy() - s(10), pr.r, pr.cy() + s(10));
+            tcx(a, mid, "等待画面…", 12, p.dim2, false);
+        }
+        // 右列信息
+        let x = pr.r + s(18);
+        let big = Rect::new(x, pr.t + s(6), r.r - s(16), pr.t + s(58));
+        tlx(a, big.l, big, &format!("{}", c.fps), 42, mix(p.acc, p.txt, 0.35), true);
+        let unit = Rect::new(x + s(52), pr.t + s(34), r.r - s(16), pr.t + s(58));
+        tlx(a, unit.l, unit, "FPS", 13, p.dim2, false);
+        let lines = [
+            format!("分辨率  {} × {}", c.cw.max(480), c.ch.max(480)),
+            format!("适配  {}", if a.cfg_fit_cold() { "覆盖 Cover" } else { "包含 Contain" }),
+            format!("已推  {} 帧", c.frames / c.devices.max(1) as u64),
+        ];
+        for (i, t) in lines.iter().enumerate() {
+            let lr = Rect::new(x, pr.t + s(68) + s(24) * i as i32, r.r - s(16), pr.t + s(68) + s(24) * i as i32 + s(20));
+            tlx(a, lr.l, lr, t, 12, p.dim, false);
+        }
+    } else {
+        let pr = Rect::new(body.l, body.t, body.r, body.b);
+        rnd(&mut a.cv, pr.inset(s(1)), s(10), [0, 0, 0], 1.0);
+        if c.bw > 0 && c.bh > 0 {
+            thumb(a, pr, &a.box_tmp.clone(), c.bw, c.bh, s(10), true);
+        } else {
+            let mid = Rect::new(pr.l, pr.cy() - s(10), pr.r, pr.cy() + s(10));
+            tcx(a, mid, "等待画面…", 12, p.dim2, false);
+        }
+        // 右下角叠一行统计
+        let tag = Rect::new(pr.r - s(196), pr.b - s(34), pr.r - s(8), pr.b - s(8));
+        rnd(&mut a.cv, tag, s(8), [8, 11, 18], 0.72);
+        let tt = format!("{} fps · 失败 {}", c.fps, c.fails);
+        tcx(a, tag, &tt, 11, mix(p.txt, p.dim, 0.2), false);
+    }
+}
+
+#[inline(never)]
+fn panel_head(a: &mut App, r: Rect, icon_kind: u8, label: &str, p: &Pal) {
+    icon(&mut a.cv, r.l, r.cy() - s(9), s(18), icon_kind, p.acc);
+    let lr = Rect::new(r.l + s(26), r.t, r.r, r.b);
+    tlx(a, lr.l, lr, label, 15, p.txt, true);
+}
+
+#[inline(never)]
+fn page_home(a: &mut App, p: &Pal, c: &Ctx) {
+    let gap = 14;
+    let cwid = (s(W - 16) - s(120) - s(gap)) / 2;
+    let ca = Rect::new(s(120), s(TOP_H + 8), s(120) + cwid, s(TOP_H + 8 + 250));
+    let cb = Rect::new(ca.r + s(gap), ca.t, s(W - 16), ca.b);
+    device_card(a, p, ca, "屏 A · 水冷头屏", "480×480", c.online, true, c);
+    device_card(a, p, cb, "屏 B · 机箱屏", "960×360", c.online && c.devices >= 2, false, c);
+
+    let py = ca.b + s(12);
+    let pb = s(H - BOT_H - 10);
+    let p1 = Rect::new(s(120), py, ca.r, pb);
+    let p2 = Rect::new(cb.l, py, s(W - 16), pb);
+
+    /* ---- 场景设置 ---- */
+    card(&mut a.cv, p1, p.card, p.line);
+    panel_head(a, Rect::new(p1.l + s(20), p1.t + s(12), p1.r - s(20), p1.t + s(40)), 5, "场景设置", p);
+
+    let x0 = p1.l + s(20);
+    let inner_r = p1.r - s(20);
+
+    // 冷屏场景
+    let r1y = p1.t + s(52);
+    let lab1 = Rect::new(x0, r1y, x0 + s(76), r1y + s(56));
+    tlx(a, lab1.l, lab1, "冷屏场景", 13, p.dim, false);
+    let th1 = Rect::new(x0 + s(76), r1y, x0 + s(76) + s(86), r1y + s(50));
+    thumb(a, th1, &a.cold_tmp.clone(), c.cw, c.ch, s(8), true);
+    let dd1 = Rect::new(th1.r + s(10), r1y + s(5), th1.r + s(10) + s(116), r1y + s(45));
+    let cold_sel = if a.cfg_cold_scene() {
+        3
+    } else {
+        idx_of(&COLD_KEYS, &a.cfg_cold())
+    };
+    dropdown(a, dd1, COLD_OPTS[cold_sel], 0, COLD_OPTS.to_vec(), cold_sel, p);
+    let bt1 = Rect::new(dd1.r + s(10), dd1.t, dd1.r + s(10) + s(78), dd1.b);
+    button(a, bt1, "选择…", 1, Cmd::PickCold, p);
+
+    // 机箱屏场景
+    let r2y = r1y + s(66);
+    let lab2 = Rect::new(x0, r2y, x0 + s(76), r2y + s(56));
+    tlx(a, lab2.l, lab2, "机箱屏场景", 13, p.dim, false);
+    let th2 = Rect::new(x0 + s(76), r2y, x0 + s(76) + s(86), r2y + s(50));
+    thumb(a, th2, &a.box_tmp.clone(), c.bw, c.bh, s(8), true);
+    let dd2 = Rect::new(th2.r + s(10), r2y + s(5), th2.r + s(10) + s(116), r2y + s(45));
+    let box_sel = if a.cfg_box_scene() {
+        3
+    } else {
+        idx_of(&BOX_KEYS, &a.cfg_box())
+    };
+    dropdown(a, dd2, BOX_OPTS[box_sel], 1, BOX_OPTS.to_vec(), box_sel, p);
+    let bt2 = Rect::new(dd2.r + s(10), dd2.t, dd2.r + s(10) + s(78), dd2.b);
+    button(a, bt2, "选择…", 1, Cmd::PickBox, p);
+
+    // 适配方式（两屏分开）
+    let ry = r2y + s(66);
+    let lr = Rect::new(x0, ry, x0 + s(76), ry + s(26));
+    tlx(a, lr.l, lr, "冷屏适配", 13, p.dim, false);
+    radio(a, Rect::new(x0 + s(76), ry, x0 + s(76) + s(102), ry + s(26)), a.cfg_fit_cold(), "覆盖 Cover", Cmd::FitCold(true), p);
+    radio(a, Rect::new(x0 + s(186), ry, x0 + s(186) + s(110), ry + s(26)), !a.cfg_fit_cold(), "包含 Contain", Cmd::FitCold(false), p);
+
+    let ry2 = ry + s(30);
+    let lr2 = Rect::new(x0, ry2, x0 + s(76), ry2 + s(26));
+    tlx(a, lr2.l, lr2, "机箱屏适配", 13, p.dim, false);
+    radio(a, Rect::new(x0 + s(76), ry2, x0 + s(76) + s(102), ry2 + s(26)), a.cfg_fit_box(), "覆盖 Cover", Cmd::FitBox(true), p);
+    radio(a, Rect::new(x0 + s(186), ry2, x0 + s(186) + s(110), ry2 + s(26)), !a.cfg_fit_box(), "包含 Contain", Cmd::FitBox(false), p);
+
+    // 屏幕旋转
+    let ry3 = ry2 + s(32);
+    let lr3 = Rect::new(x0, ry3, x0 + s(76), ry3 + s(26));
+    tlx(a, lr3.l, lr3, "机箱旋转", 13, p.dim, false);
+    let rot = a.cfg_rot();
+    radio(a, Rect::new(x0 + s(76), ry3, x0 + s(76) + s(58), ry3 + s(26)), rot == "none", "正常", Cmd::Rot(0), p);
+    radio(a, Rect::new(x0 + s(140), ry3, x0 + s(140) + s(72), ry3 + s(26)), rot == "cw", "顺时针", Cmd::Rot(1), p);
+    radio(a, Rect::new(x0 + s(216), ry3, x0 + s(216) + s(84), ry3 + s(26)), rot == "ccw", "逆时针", Cmd::Rot(2), p);
+
+    let note = Rect::new(x0, p1.b - s(30), inner_r, p1.b - s(10));
+    tlx(a, note.l, note, "「选择…」换成本地图片或视频，整屏替换；改完立即生效，1~2 秒后屏上能看到。", 11, p.dim2, false);
+
+    /* ---- 显示选项 ---- */
+    card(&mut a.cv, p2, p.card, p.line);
+    panel_head(a, Rect::new(p2.l + s(20), p2.t + s(12), p2.r - s(20), p2.t + s(40)), 2, "显示选项", p);
+    let x2 = p2.l + s(20);
+    let xr = p2.r - s(20);
+
+    // 主题 + 帧率
+    let ty = p2.t + s(54);
+    let tl = Rect::new(x2, ty, x2 + s(70), ty + s(40));
+    tlx(a, tl.l, tl, "主题风格", 13, p.dim, false);
+    let theme_names: [&'static str; 5] = [
+        crate::theme::get(crate::theme::KEYS[0]).name,
+        crate::theme::get(crate::theme::KEYS[1]).name,
+        crate::theme::get(crate::theme::KEYS[2]).name,
+        crate::theme::get(crate::theme::KEYS[3]).name,
+        crate::theme::get(crate::theme::KEYS[4]).name,
+    ];
+    let tsel = idx_of(&crate::theme::KEYS, &a.cfg_theme());
+    let tdd = Rect::new(x2 + s(72), ty, x2 + s(72) + s(126), ty + s(40));
+    dropdown(a, tdd, theme_names[tsel], 2, theme_names.to_vec(), tsel, p);
+
+    let fl = Rect::new(tdd.r + s(16), ty, tdd.r + s(16) + s(70), ty + s(40));
+    tlx(a, fl.l, fl, "帧率上限", 13, p.dim, false);
+    let fsel = match a.cfg_fps() {
+        15 => 0,
+        60 => 2,
+        _ => 1,
+    };
+    let fdd = Rect::new(fl.l + s(74), ty, xr, ty + s(40));
+    dropdown(a, fdd, FPS_OPTS[fsel], 3, FPS_OK(), fsel, p);
+
+    // 开关三连
+    let mut ry = ty + s(58);
+    let rows: [(Cmd, &str, bool, &str); 3] = [
+        (Cmd::AutoStart, "自动启动", a.cfg_auto(), "程序起来后自动开始推流"),
+        (Cmd::BootStart, "开机自启", a.boot_on(), "登录 Windows 后自动运行"),
+        (Cmd::Temps, "温度显示", a.cfg_temps(), "屏上显示 CPU / GPU 温度"),
+    ];
+    for (cmd, lb, on, hint) in rows.iter() {
+        let lr = Rect::new(x2, ry, x2 + s(70), ry + s(26));
+        tlx(a, lr.l, lr, lb, 13, p.txt, false);
+        toggle(a, Rect::new(x2 + s(74), ry, x2 + s(74) + s(52), ry + s(26)), *on, *cmd, p);
+        let hr = Rect::new(x2 + s(136), ry, xr, ry + s(26));
+        tlx(a, hr.l, hr, hint, 11, p.dim2, false);
+        ry += s(40);
+    }
+
+    // 按钮排
+    let by = ry + s(6);
+    let bw = s(112);
+    let bh = s(38);
+    button(a, Rect::new(x2, by, x2 + bw, by + bh), "打开目录", 1, Cmd::OpenDir, p);
+    button(a, Rect::new(x2 + bw + s(10), by, x2 + bw * 2 + s(10), by + bh), "打开日志", 1, Cmd::OpenLog, p);
+    button(a, Rect::new(x2 + bw * 2 + s(20), by, x2 + bw * 2 + s(20) + s(120), by + bh), "恢复默认", 3, Cmd::Reset, p);
+
+    let web = Rect::new(x2, by + s(50), xr, by + s(70));
+    tlx(a, web.l, web, "网页控制台 http://127.0.0.1:8787 （可选，不装浏览器也能用本窗口）", 11, p.dim2, false);
 }
