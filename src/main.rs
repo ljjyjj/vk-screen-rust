@@ -163,6 +163,9 @@ fn main() {
                     if let Some(mut b) = bridge.take() {
                         b.retire();
                     }
+                    // 桥已经 retire 完、帧循环马上退出：立 stopped 标志，
+                    // 让窗口线程用「限时等待 + 兜底」确认没有线程在写 USB 帧了，再销毁窗口
+                    push::RENDER_STOPPED.store(true, std::sync::atomic::Ordering::SeqCst);
                     // 这里**不能** std::process::exit：那会跳过所有 Drop（USB 管道、GDI+ 句柄、
                     // 文件句柄全部原地不管）。改成请窗口线程结束消息循环 → run() 正常返回 →
                     // 主线程收尾 → 进程自然退出。
