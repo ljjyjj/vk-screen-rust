@@ -198,7 +198,9 @@ fn handle(mut s: TcpStream, sh: Arc<Shared>) {
                             Err(_) => break,
                         }
                     }
-                    let body = String::from_utf8_lossy(&buf[body_start..]).to_string();
+                    // 只取 Content-Length 声明的这一段：keep-alive / 粘包时，后面还挂着下一个请求的字节
+                    let end = body_start + clen.min(buf.len().saturating_sub(body_start));
+                    let body = String::from_utf8_lossy(&buf[body_start..end]).to_string();
                     respond(&mut s, &sh, &method, &path, &body);
                     return;
                 }
