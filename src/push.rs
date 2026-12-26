@@ -24,16 +24,54 @@ pub struct Runtime {
     pub fps: u32,
     pub restart: bool,
     pub quit: bool,
+    /// 当前桥的世代号：只有本世代桥的输出才允许写 devs / ready。
+    /// 桥被替换后，旧桥上那些“晚到”的 DEV/READY 行会被直接丢弃，不会污染新桥状态。
+    pub cur_gen: u64,
 }
 
 pub struct Bridge {
     pub child: Child,
     pub stdin: Option<ChildStdin>,
     runtime: Arc<Mutex<Runtime>>,
+    /// 本桥的世代号
+    pub gen: u64,
+}
+
+/// 只接受“当世代”桥的输出。返回 true 表示这一行被采纳（可以照抄进日志）。
+fn apply_line(rt: &Arc<Mutex<Runtime>>, gen: u64, line: &str) -> bool {
+    if let Ok(mut r) = rt.lock() {
+        if r.cur_gen != gen {
+            return false;
+        }
+        if let Some(rest) = line.strip_prefix("DEV ") {
+            let p: Vec<&str> = rest.split_whitespace().collect();
+            if p.len() >= 4 {
+                // 桥会重复上报同一块屏，按 idx 去重覆盖，绕不能让 devs 越堆越多
+                let d = Dev {
+                    idx: p[0].parse().unwrap_or(0),
+                    w: p[1].parse().unwrap_or(480),
+                    h: p[2].parse().unwrap_or(480),
+                    is_box: p[3] == "1",
+                };
+                match r.devs.iter_mut().find(|x| x.idx == d.idx) {
+                    Some(slot) => *slot = d,
+                    None => r.devs.push(d),
+                }
+            }
+        } else if line == "READY" {
+            r.ready = true;
+        }
+        return true;
+    }
+    false
 }
 
 impl Bridge {
     pub fn spawn(exe_dir: &Path, runtime: Arc<Mutex<Runtime>>) -> std::io::Result<Bridge> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+        let gen = NEXT_GEN.fetch_add(1, Ordering::SeqCst);
+
         let node = exe_dir.join("node").join("node.exe");
         let script = exe_dir.join("push.js");
         let mut child = Command::new(node)
@@ -48,6 +86,12 @@ impl Bridge {
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
 
+        // 登记世代：从这一刻起，上一代桥的输出线程说什么都不算数了
+        if let Ok(mut rt) = runtime.lock() {
+            rt.cur_gen = gen;
+            rt.ready = false;
+        }
+
         {
             let rt = runtime.clone();
             let log = exe_dir.join("push.log");
@@ -55,26 +99,9 @@ impl Bridge {
                 let r = BufReader::new(stdout);
                 for line in r.lines().flatten() {
                     let line = line.trim().to_string();
-                    let mut rt = rt.lock().unwrap();
-                    if let Some(rest) = line.strip_prefix("DEV ") {
-                        let p: Vec<&str> = rest.split_whitespace().collect();
-                        if p.len() >= 4 {
-                            // 桥会重复上报同一块屏，按 idx 去重覆盖，绝不能让 devs 越堆越多
-                            let d = Dev {
-                                idx: p[0].parse().unwrap_or(0),
-                                w: p[1].parse().unwrap_or(480),
-                                h: p[2].parse().unwrap_or(480),
-                                is_box: p[3] == "1",
-                            };
-                            match rt.devs.iter_mut().find(|x| x.idx == d.idx) {
-                                Some(slot) => *slot = d,
-                                None => rt.devs.push(d),
-                            }
-                        }
-                    } else if line == "READY" {
-                        rt.ready = true;
+                    if !apply_line(&rt, gen, &line) {
+                        continue; // 旧世代的残留输出，丢弃
                     }
-                    drop(rt);
                     append_log(&log, &format!("[out] {}", line));
                 }
             });
@@ -88,7 +115,7 @@ impl Bridge {
                 append_log(&log, &format!("[err] {}", s));
             });
         }
-        Ok(Bridge { child, stdin: Some(stdin), runtime })
+        Ok(Bridge { child, stdin: Some(stdin), runtime, gen })
     }
 
     pub fn alive(&mut self) -> bool {
@@ -109,7 +136,7 @@ impl Bridge {
         Ok(self.stdin.as_mut().map(|s| s.flush()).transpose()?.unwrap_or(()))
     }
 
-    /// 优雅停机：先关掉管道让 node 桥把当前这一帧写完自己退出。
+    /// 优雅停机：先关掉管道让 node 桥把当前这一帧写完之后自己退出。
     /// 返回 true 表示它确实自己退了；false 表示超时还在（调用方自己决定要不要收拾）。
     pub fn shutdown(&mut self, wait_ms: u64) -> bool {
         self.stdin = None;
@@ -134,7 +161,7 @@ impl Bridge {
         }
     }
 
-    /// 停桥：先优雅，超时再收尸，绝不留着旧桥继续抢设备
+    /// 停桥：先优雅，超时再收尸，绕不留着旧桥继续抢设备
     pub fn retire(&mut self) {
         let graceful = self.shutdown(2500);
         let code = self.exit_code();
@@ -168,8 +195,22 @@ fn log_hint() -> std::path::PathBuf {
 }
 
 pub fn append_log(path: &Path, msg: &str) {
-    use std::fs::OpenOptions;
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{} {}", crate::clock::now().date_str(), msg);
+    use std::io::Write;
+    use std::sync::Mutex;
+    // 桥 stdout 线程、渲染线程、窗口线程都会写同一份 push.log：
+    // 1) 进程内用一把锁串行化，避免同一行被两段拼接；
+    // 2) 先拼成完整一行再一次 write_all，落到系统层就是单次 WriteFile（O_APPEND 语义）。
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _g = match LOCK.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let line = format!("{} {}\n", crate::clock::now().date_str(), msg);
+        let _ = f.write_all(line.as_bytes());
     }
 }
