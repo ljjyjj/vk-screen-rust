@@ -1,2 +1,4 @@
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "link-arg=res/app.res"]
+# app.res = exe 内嵌图标 + 中文版本信息（由 tools\build.ps1 生成）
+# /MAP = 额外生成 vk-screen-rust.map：崩溃日志里只有 RVA，要靠它翻回函数名
+rustflags = ["-C", "link-arg=res/app.res", "-C", "link-arg=/MAP:target/release/vk-screen-rust.map"]
