@@ -208,16 +208,29 @@ fn parse_val(b: &[char], i: &mut usize) -> Option<Json> {
             Some(Json::Str(s))
         }
         't' => {
-            *i += 4;
-            Some(Json::Bool(true))
+            // 更严格：必须真的是 "true"，否则当畸形输入返回 None（截断的 config 不会把小尾巴吃掉）
+            if *i + 4 <= b.len() && &b[*i..*i + 4] == &['t', 'r', 'u', 'e'] {
+                *i += 4;
+                Some(Json::Bool(true))
+            } else {
+                None
+            }
         }
         'f' => {
-            *i += 5;
-            Some(Json::Bool(false))
+            if *i + 5 <= b.len() && &b[*i..*i + 5] == &['f', 'a', 'l', 's', 'e'] {
+                *i += 5;
+                Some(Json::Bool(false))
+            } else {
+                None
+            }
         }
         'n' => {
-            *i += 4;
-            Some(Json::Null)
+            if *i + 4 <= b.len() && &b[*i..*i + 4] == &['n', 'u', 'l', 'l'] {
+                *i += 4;
+                Some(Json::Null)
+            } else {
+                None
+            }
         }
         _ => {
             let start = *i;
