@@ -25,7 +25,7 @@ pub struct Runtime {
     pub restart: bool,
     pub quit: bool,
     /// 当前桥的世代号：只有本世代桥的输出才允许写 devs / ready。
-    /// 桥被替换后，旧桥上那些“晚到”的 DEV/READY 行会被直接丢弃，不会污染新桥状态。
+    /// 桥被替换后，旧桥上那些"晚到"的 DEV/READY 行会被直接丢弃，不会污染新桥状态。
     pub cur_gen: u64,
 }
 
@@ -37,7 +37,7 @@ pub struct Bridge {
     pub gen: u64,
 }
 
-/// 只接受“当世代”桥的输出。返回 true 表示这一行被采纳（可以照抄进日志）。
+/// 只接受"当世代"桥的输出。返回 true 表示这一行被采纳（可以照抄进日志）。
 fn apply_line(rt: &Arc<Mutex<Runtime>>, gen: u64, line: &str) -> bool {
     if let Ok(mut r) = rt.lock() {
         if r.cur_gen != gen {
@@ -46,7 +46,7 @@ fn apply_line(rt: &Arc<Mutex<Runtime>>, gen: u64, line: &str) -> bool {
         if let Some(rest) = line.strip_prefix("DEV ") {
             let p: Vec<&str> = rest.split_whitespace().collect();
             if p.len() >= 4 {
-                // 桥会重复上报同一块屏，按 idx 去重覆盖，绕不能让 devs 越堆越多
+                // 桥会重复上报同一块屏，按 idx 去重覆盖，绝不能让 devs 越堆越多
                 let d = Dev {
                     idx: p[0].parse().unwrap_or(0),
                     w: p[1].parse().unwrap_or(480),
@@ -136,7 +136,7 @@ impl Bridge {
         Ok(self.stdin.as_mut().map(|s| s.flush()).transpose()?.unwrap_or(()))
     }
 
-    /// 优雅停机：先关掉管道让 node 桥把当前这一帧写完之后自己退出。
+    /// 优雅停机：先关掉管道让 node 桥把当前这一帧写完自己退出。
     /// 返回 true 表示它确实自己退了；false 表示超时还在（调用方自己决定要不要收拾）。
     pub fn shutdown(&mut self, wait_ms: u64) -> bool {
         self.stdin = None;
@@ -161,7 +161,7 @@ impl Bridge {
         }
     }
 
-    /// 停桥：先优雅，超时再收尸，绕不留着旧桥继续抢设备
+    /// 停桥：先优雅，超时再收尸，绝不留着旧桥继续抢设备
     pub fn retire(&mut self) {
         let graceful = self.shutdown(2500);
         let code = self.exit_code();
