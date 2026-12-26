@@ -146,7 +146,8 @@ impl Config {
             None => s.push_str("  \"panelScene\": null\n"),
         }
         s.push_str("}\n");
-        let _ = std::fs::write(path, s);
+        // 原子替换：避免热加载线程读到半截 JSON（写 config.json.tmp 成功后同卷改名覆盖）
+        save_atomic(path, s.as_bytes());
     }
 
     pub fn to_json(&self) -> String {
@@ -167,4 +168,31 @@ impl Config {
             self.panel_scene.clone().unwrap_or_else(|| "null".into())
         )
     }
+}
+
+/// 原子落盘：先写同目录的 `config.json.tmp` 并 flush，再用 `fs::rename`
+/// （Windows 下走 MoveFileExW + MOVEFILE_REPLACE_EXISTING，同卷改名是原子的）
+/// 覆盖正式文件；失败时清掉残留 .tmp，避免目录里堆积半截文件。
+/// 多个线程（窗口线程、8787 控制台）可能同时调，用一把全局锁串行化。
+fn save_atomic(path: &std::path::Path, data: &[u8]) {
+    use std::io::Write;
+    use std::sync::Mutex;
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _g = match LOCK.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    let tmp = path.with_extension("json.tmp");
+    let mut ok = false;
+    if let Ok(mut f) = std::fs::File::create(&tmp) {
+        if f.write_all(data).is_ok() && f.sync_all().is_ok() {
+            ok = true;
+        }
+    }
+    if ok {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
 }
