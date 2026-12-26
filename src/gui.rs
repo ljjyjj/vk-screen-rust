@@ -167,6 +167,9 @@ fn preview(sh: &Shared, is_box: bool) -> Vec<u8> {
     cv.to_bmp()
 }
 
+/// 请求体上限：本机控制台的 JSON 都是几百字节，1 MB 已经绰绰有余
+const MAX_BODY: usize = 1024 * 1024;
+
 fn handle(mut s: TcpStream, sh: Arc<Shared>) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     let mut buf = Vec::new();
@@ -187,7 +190,9 @@ fn handle(mut s: TcpStream, sh: Arc<Shared>) {
                     for l in lines {
                         let ll = l.to_ascii_lowercase();
                         if let Some(v) = ll.strip_prefix("content-length:") {
-                            clen = v.trim().parse().unwrap_or(0);
+                            // 上限保护：本机控制台所有请求体都是几百字节的 JSON，
+                            // 声明超过 MAX_BODY 的一律按 0 处理，免得被误传/恶意值拖进长循环或超大分配
+                            clen = v.trim().parse::<usize>().unwrap_or(0).min(MAX_BODY);
                         }
                     }
                     let body_start = pos + 4;
