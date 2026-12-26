@@ -919,14 +919,14 @@ extern "system" fn wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isize {
             0
         }
         0x0002 => {
-            // 窗口销毁：把实例指针从 USERDATA 摘掉并释放（Assets 的 GDI+ 句柄随之收掉），
-            // 原子 HWND 清零，避免退出时序里别的线程往已销毁的窗口发消息。
+            // 窗口销毁：先把实例指针从 USERDATA 摘掉、原子 HWND 清零（这两步在同一段里完成，
+            // 之后任何线程 request_quit() 都投不出消息），最后才释放 App（GDI+ 句柄随之收掉）。
             let old = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut App;
+            HWND.store(0, Ordering::SeqCst);
             if !old.is_null() {
                 unsafe { drop(Box::from_raw(old)) };
             }
-            HWND.store(0, Ordering::SeqCst);
-            wlog("WM_DESTROY -> 清 USERDATA/HWND，PostQuitMessage");
+            wlog("WM_DESTROY -> 清 USERDATA/HWND，释放 App，PostQuitMessage");
             unsafe { PostQuitMessage(0) };
             0
         }
@@ -1045,5 +1045,10 @@ pub fn run(ui: Arc<Mutex<UiData>>) {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+        // 消息循环结束（退出/关窗）：先留一点时间让渲染线程看到 quit 标志并停手，
+        // 再显式销毁窗口，把 App（含 GDI+ 对象）在窗口线程自己的栈上安全收掉
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        wlog("消息循环结束 -> DestroyWindow 收尾");
+        unsafe { DestroyWindow(hwnd) };
     }
 }
