@@ -22,3 +22,10 @@ media/
 # 本机运行配置（示例见 config.example.json）
 config.json
 casecfg.json
+
+# 资源编译产物与图标（由 tools\build.ps1 从 docs\icon-source.png 生成）
+res/
+app.ico
+
+# app.rc 由 tools\build.ps1 生成（GBK 编码，不入库）
+app.rc
