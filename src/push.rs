@@ -126,18 +126,45 @@ impl Bridge {
         }
     }
 
+    /// 桥进程的退出码（还在跑就是 None）
+    pub fn exit_code(&mut self) -> Option<i32> {
+        match self.child.try_wait() {
+            Ok(Some(st)) => Some(st.code().unwrap_or(-1)),
+            _ => None,
+        }
+    }
+
     /// 停桥：先优雅，超时再收尸，绝不留着旧桥继续抢设备
     pub fn retire(&mut self) {
-        if !self.shutdown(2500) {
+        let graceful = self.shutdown(2500);
+        let code = self.exit_code();
+        if !graceful {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+        append_log(
+            &log_hint(),
+            &format!(
+                "bridge retired: graceful={} code={:?} (None=被信号/强杀)",
+                graceful, code
+            ),
+        );
     }
 
     pub fn kill(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        append_log(&log_hint(), "bridge killed (force)");
     }
+}
+
+/// 统一往 exe 目录的 push.log 写（子进程生命周期用，不依赖外面传路径）
+fn log_hint() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("push.log")
 }
 
 pub fn append_log(path: &Path, msg: &str) {

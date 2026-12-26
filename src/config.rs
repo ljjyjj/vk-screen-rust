@@ -10,6 +10,7 @@ pub struct Config {
     pub unit: String,
     pub show_temps: bool,
     pub gui: bool,
+    pub auto_start: bool,
     pub panel_rotate: String,
     pub fit: String,
     pub cold_fit: String,
@@ -28,6 +29,7 @@ impl Default for Config {
             unit: "C".into(),
             show_temps: true,
             gui: true,
+            auto_start: true,
             panel_rotate: "cw".into(),
             fit: "cover".into(),
             cold_fit: "cover".into(),
@@ -65,6 +67,9 @@ impl Config {
         }
         if let Some(v) = j.get("gui").and_then(|x| x.as_bool()) {
             self.gui = v;
+        }
+        if let Some(v) = j.get("autoStart").and_then(|x| x.as_bool()) {
+            self.auto_start = v;
         }
         if let Some(v) = j.get("fit").and_then(|x| x.as_str()) {
             if v == "cover" || v == "contain" {
@@ -128,6 +133,7 @@ impl Config {
         s.push_str(&format!("  \"unit\": \"{}\",\n", self.unit));
         s.push_str(&format!("  \"showTemps\": {},\n", self.show_temps));
         s.push_str(&format!("  \"gui\": {},\n", self.gui));
+        s.push_str(&format!("  \"autoStart\": {},\n", self.auto_start));
         s.push_str(&format!("  \"coldFit\": \"{}\",\n", self.cold_fit));
         s.push_str(&format!("  \"boxFit\": \"{}\",\n", self.box_fit));
         s.push_str(&format!("  \"panelRotate\": \"{}\",\n", self.panel_rotate));
@@ -145,7 +151,7 @@ impl Config {
 
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"theme\":\"{}\",\"cold\":\"{}\",\"panel\":\"{}\",\"fps\":{},\"unit\":\"{}\",\"showTemps\":{},\"gui\":{},\"panelRotate\":\"{}\",\"coldFit\":\"{}\",\"boxFit\":\"{}\",\"coldScene\":{},\"panelScene\":{}}}",
+            "{{\"theme\":\"{}\",\"cold\":\"{}\",\"panel\":\"{}\",\"fps\":{},\"unit\":\"{}\",\"showTemps\":{},\"gui\":{},\"autoStart\":{},\"panelRotate\":\"{}\",\"coldFit\":\"{}\",\"boxFit\":\"{}\",\"coldScene\":{},\"panelScene\":{}}}",
             self.theme,
             self.cold,
             self.panel,
@@ -153,6 +159,7 @@ impl Config {
             self.unit,
             self.show_temps,
             self.gui,
+            self.auto_start,
             self.panel_rotate,
             self.cold_fit,
             self.box_fit,
