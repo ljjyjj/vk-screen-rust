@@ -1,0 +1,14 @@
+{
+  "theme": "lava",
+  "cold": "media",
+  "panel": "media",
+  "fps": 30,
+  "unit": "C",
+  "showTemps": true,
+  "gui": true,
+  "coldFit": "contain",
+  "boxFit": "contain",
+  "panelRotate": "cw",
+  "coldScene": {"w":480,"h":480,"bg":"black","items":[{"type":"video","x":0,"y":0,"w":480,"h":480,"path":"media/BV1s61XzREJU_960.mp4","fit":"cover"}]},
+  "panelScene": {"w":960,"h":360,"bg":"black","items":[{"type":"video","x":0,"y":0,"w":960,"h":360,"path":"media/BV1s61XzREJU_960.mp4","fit":"cover"}]}
+}

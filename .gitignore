@@ -1,0 +1,24 @@
+# 编译产物
+target/
+*.pdb
+
+# 运行时产物
+vk-screen-rust.exe
+dumps/
+push.log
+*.log
+
+# 厂商 SDK / Node 运行时（版权原因不入库，见 README）
+MSDisplayAddon.node
+node/
+
+# 素材与预览临时文件
+media/
+*.mp4
+*.bmp
+*.png
+!docs/*.png
+
+# 本机运行配置（示例见 config.example.json）
+config.json
+casecfg.json
