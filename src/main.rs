@@ -20,9 +20,11 @@ fn main() {
     // 单实例：内核互斥量兜底（比端口/窗口名可靠，开机同时双击也不会起来两份）
     if !window::single_instance() {
         window::activate_existing();
+        trace_exit("single_instance 说已有一份在跑，本次退出", 1);
         return;
     }
     if window::activate_existing() {
+        trace_exit("8787 已有实例应答，本次退出", 2);
         return;
     }
     window::init_dpi();
@@ -37,6 +39,9 @@ fn main() {
     }
     let cfg_path = dir.join("config.json");
     let log = dir.join("push.log");
+
+    // 崩溃/panic 自记：出事时把异常码、出错地址、调用栈写进 push.log，方便事后定位
+    install_crash_handlers(&log);
 
     let cfg = config::Config::load(&cfg_path);
     cfg.save(&cfg_path);
@@ -66,6 +71,12 @@ fn main() {
         bw: 0,
         bh: 0,
         restart_requested: false,
+        frames: 0,
+        fps: 0,
+        fails: 0,
+        devices: 0,
+        cpu: 0,
+        up: 0,
     }));
 
     stats::spawn_sampler(st.clone());
@@ -135,16 +146,19 @@ fn main() {
             let mut next_spawn = Instant::now();
             let mut shown_devs = 0usize;
             let mut log_flush = Instant::now();
+            let mut beat = Instant::now();
             let mut last_pub = Instant::now();
             let mut empty_since: Option<Instant> = None;
             let mut heal_tries = 0u32;
             let dbg = std::env::var("VKDBG").is_ok();
+            let boot_at = Instant::now();
 
             loop {
                 let t_frame = Instant::now();
                 let quit_now = { rt.lock().unwrap().quit };
                 if quit_now {
                     push::append_log(&log, "quit requested -> graceful shutdown");
+                    trace_exit("quit 标志 -> 渲染线程优雅收桥", 3);
                     if let Some(mut b) = bridge.take() {
                         b.retire();
                     }
@@ -176,11 +190,15 @@ fn main() {
                     }
                     next_spawn = Instant::now() + Duration::from_millis(1200);
                     shown_devs = 0;
+                    // 手动重启要重新给满自愈次数，不然被上次的上限卡死
+                    heal_tries = 0;
+                    empty_since = None;
                 }
 
                 if let Some(b) = bridge.as_mut() {
                     if !b.alive() {
-                        push::append_log(&log, "bridge exited");
+                        let code = b.exit_code();
+                        push::append_log(&log, &format!("bridge exited: code={:?}", code));
                         if let Some(mut dead) = bridge.take() {
                             dead.retire();
                         }
@@ -214,7 +232,7 @@ fn main() {
                 }
 
                 // 自愈：桥起来了却一块屏都没枚举到（上一个桥的句柄还没放开），
-                // 等 20 秒还没有就换一个新桥重来，最多 3 次
+                // 等 8 秒还没有就换一个新桥重来
                 if ready && devs.is_empty() {
                     match empty_since {
                         None => empty_since = Some(Instant::now()),
@@ -228,18 +246,18 @@ fn main() {
                                     empty_since = None;
                                 } else {
                                     heal_tries += 1;
-                                    push::append_log(&log, &format!("no device enumerated -> respawn bridge #{}", heal_tries));
-                                    if let Some(mut b) = bridge.take() {
-                                        b.retire();
-                                    }
-                                    {
-                                        let mut r = rt.lock().unwrap();
-                                        r.devs.clear();
-                                        r.ready = false;
-                                    }
-                                    next_spawn = Instant::now() + Duration::from_millis(1500);
-                                    shown_devs = 0;
-                                    empty_since = None;
+                                push::append_log(&log, &format!("no device enumerated -> respawn bridge #{}", heal_tries));
+                                if let Some(mut b) = bridge.take() {
+                                    b.retire();
+                                }
+                                {
+                                    let mut r = rt.lock().unwrap();
+                                    r.devs.clear();
+                                    r.ready = false;
+                                }
+                                next_spawn = Instant::now() + Duration::from_millis(1500);
+                                shown_devs = 0;
+                                empty_since = None;
                                 }
                             }
                         }
@@ -300,7 +318,7 @@ fn main() {
                     rotbuf = canvas::rot90(&boxc.buf, boxc.w, boxc.h, cfg.panel_rotate == "cw");
                 }
 
-                if ready {
+                if ready && cfg.auto_start {
                     for d in &devs {
                         let mut ok = false;
                         if d.is_box && test_bar {
@@ -335,16 +353,37 @@ fn main() {
 
                 // 给窗口喂预览（约 5Hz）
                 if last_pub.elapsed() >= Duration::from_millis(200) {
-                    let (fails, fps) = {
+                    let (fails, fps, frames) = {
                         let r = rt.lock().unwrap();
-                        (r.fails, r.fps)
+                        (r.fails, r.fps, r.frames)
                     };
-                    let status = if ready {
+                    let status = if !cfg.auto_start {
+                        "○ 已暂停推流".to_string()
+                    } else if ready {
                         format!("● 已连接 {} 块屏 · {} fps · 失败 {}", devs.len(), fps, fails)
                     } else {
                         "○ 正在连接屏…".to_string()
                     };
-                    window::publish(&ui, &cold.buf, cold.w as u32, cold.h as u32, &boxc.buf, boxc.w as u32, boxc.h as u32, &status, ready);
+                    let cpu = st.lock().unwrap().cpu;
+                    window::publish(
+                        &ui,
+                        &cold.buf,
+                        cold.w as u32,
+                        cold.h as u32,
+                        &boxc.buf,
+                        boxc.w as u32,
+                        boxc.h as u32,
+                        &status,
+                        ready,
+                        window::Pub {
+                            frames,
+                            fps,
+                            fails,
+                            devices: devs.len() as u32,
+                            cpu,
+                            up: boot_at.elapsed().as_secs(),
+                        },
+                    );
                     last_pub = Instant::now();
                 }
 
@@ -353,6 +392,17 @@ fn main() {
                         push::append_log(&log, &format!("[asset] {}", m));
                     }
                     log_flush = Instant::now();
+                }
+
+                // 心跳：每分钟一行。下次如果进程莫名消失，看心跳停在哪一刻就能判断
+                // 是渲染线程自己停了，还是被外部（安全软件/系统）直接干掉
+                if beat.elapsed() > Duration::from_secs(60) {
+                    let (fr, dv) = {
+                        let r = rt.lock().unwrap();
+                        (r.frames, r.devs.len())
+                    };
+                    push::append_log(&log, &format!("[beat] frames={} devs={} pid={}", fr, dv, std::process::id()));
+                    beat = Instant::now();
                 }
 
                 // 严格按设定帧率节拍，避免空转烧 CPU 也避免过度占用 USB 带宽
@@ -364,8 +414,106 @@ fn main() {
         });
     }
 
-    // 主线程跑窗口，关窗即退出
+    // 主线程跑窗口。注意：点「退出」/关窗会走到这里，别直接 return —— 先让渲染线程把桥优雅收掉，
+    // 否则进程一没，USB 句柄落在半空，xHCI 有可能整机僵死。
     window::run(ui);
+    push::append_log(&log, "window thread ended -> shutting down bridge");
+    trace_exit("窗口线程结束（点退出/关窗/被销毁）", 4);
+    {
+        if let Ok(mut r) = rt.lock() {
+            r.quit = true;
+        }
+    }
+    // 渲染线程看到 quit 会 retire() 桥（关管道 → 轮询 → 兜底 kill）再 process::exit(0)；
+    // 这段只是兜底：正常情况下走不到返回
+    std::thread::sleep(Duration::from_millis(2500));
+    trace_exit("兜底：主线程走完仍在，直接返回", 5);
+}
+
+/* ---------------- 崩溃自记 ---------------- */
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetUnhandledExceptionFilter(f: usize) -> usize;
+    fn RtlCaptureStackBackTrace(skip: u32, frames: u32, buf: *mut *mut std::ffi::c_void, hash: *mut u32) -> u16;
+}
+
+#[repr(C)]
+struct ExceptionRecord {
+    code: u32,
+    flags: u32,
+    record: *mut std::ffi::c_void,
+    address: *mut std::ffi::c_void,
+    n_params: u32,
+    _pad: u32,
+    info: [u64; 15],
+}
+
+#[repr(C)]
+struct ExceptionPointers {
+    record: *mut ExceptionRecord,
+    context: *mut std::ffi::c_void,
+}
+
+/// 记录"进程从哪条路径退出的"。排查无声退出时这是唯一靠得住的东西：
+/// 每条退出路径都留一行 + 路径编号，事后看 push.log 就知道走的是哪一条。
+fn trace_exit(why: &str, path: u32) {
+    crash_log(&format!("[EXIT] path={} pid={} {}\n", path, std::process::id(), why));
+}
+
+fn crash_log(msg: &str) {
+    use std::io::Write;
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let p = dir.join("push.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = f.write_all(msg.as_bytes());
+    }
+}
+
+extern "system" fn on_fatal(info: *mut ExceptionPointers) -> i32 {
+    let mut s = String::from("[FATAL] 未处理异常：");
+    if !info.is_null() && unsafe { !(*info).record.is_null() } {
+        let r = unsafe { &*(*info).record };
+        let base = exe_base();
+        let rva = (r.address as usize).wrapping_sub(base);
+        s.push_str(&format!("code=0x{:08X} rva=0x{:X} ", r.code, rva));
+        if r.n_params >= 2 {
+            s.push_str(&format!("info0={} write_addr=0x{:X} ", r.info[0], r.info[1]));
+        }
+        let mut frames = [std::ptr::null_mut::<std::ffi::c_void>(); 32];
+        let n = unsafe { RtlCaptureStackBackTrace(2, 32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+        s.push_str("\n  栈：");
+        for i in 0..n as usize {
+            let a = frames[i] as usize;
+            s.push_str(&format!(" 0x{:X}", a.wrapping_sub(base)));
+        }
+        s.push('\n');
+    }
+    crash_log(&s);
+    0 // EXCEPTION_CONTINUE_SEARCH：交给系统照常处理（照常生成 dump）
+}
+
+fn exe_base() -> usize {
+    extern "system" {
+        fn GetModuleHandleW(n: *const u16) -> isize;
+    }
+    unsafe { GetModuleHandleW(std::ptr::null()) as usize }
+}
+
+fn install_crash_handlers(_log: &PathBuf) {
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_else(|| "?".into());
+        crash_log(&format!("[PANIC] {} @ {}\n", info, loc));
+    }));
+    unsafe {
+        SetUnhandledExceptionFilter(on_fatal as usize);
+    }
 }
 
 /* 机箱屏硬件自检图：四条竖彩条，一眼能看出有没有画面、方向对不对 */
