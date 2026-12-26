@@ -214,14 +214,26 @@ pub struct Assets {
     family: *mut c_void,
     fonts: HashMap<i64, *mut c_void>,
     pub log: Vec<String>,
+    /// UI 文字批处理缓存：(buffer 指针, w, h, GDI+ bitmap, graphics)。
+    /// 以前每画一行字都新建/销毁一次整屏 bitmap，一屏 80 行字就是 80 次 3MB 位图对象，
+    /// 又慢又抖；同一个画布缓冲区复用一套 bitmap+graphics 就够了。
+    ui_cache: Option<(usize, i32, i32, *mut c_void, *mut c_void)>,
 }
 
+/// 线程约束（重要，改代码前先读）：
+/// `Assets` 里缓存了 GDI+ 的 FontFamily / Font 原生句柄，这些对象不是线程安全的。
+/// 本工程的使用约定是**一个 Assets 实例只归一个线程用**：
+///   - 渲染线程：`main.rs` 里 `Assets::new(dir, true)` 在 spawn 的闭包内部创建，只有该线程碰；
+///   - 窗口线程：`window.rs` 里自己一份，只有 UI 线程碰；
+///   - HTTP 预览：`gui::Shared::preview_assets`，外面套 `Mutex`，同一时刻只有一个请求线程在用。
+/// 也就是说跨线程只"先后"使用、不"同时"使用（Mutex 保证），这是 GDI+ 能接受的用法。
+/// 下面这个 Send 只是为了能塞进 `Arc<Mutex<Shared>>`；**不要**把它理解成"Assets 可以随便跨线程共享"。
 unsafe impl Send for Assets {}
 
 impl Assets {
     pub fn new(base: std::path::PathBuf, video_on: bool) -> Assets {
         gdi_init();
-        Assets { images: HashMap::new(), videos: HashMap::new(), used: HashMap::new(), base, video_on, fps: 60, family: std::ptr::null_mut(), fonts: HashMap::new(), log: Vec::new() }
+        Assets { images: HashMap::new(), videos: HashMap::new(), used: HashMap::new(), base, video_on, fps: 60, family: std::ptr::null_mut(), fonts: HashMap::new(), log: Vec::new(), ui_cache: None }
     }
 
     pub fn gc_videos(&mut self) {
@@ -357,7 +369,11 @@ fn blit(cv: &mut Canvas, src: &[u8], sw: i32, sh: i32, x: i32, y: i32, w: i32, h
             if sx < 0 || sx >= sw {
                 continue;
             }
-            let si = ((sy * sw + sx) * 4) as usize;
+            // 索引一律用 i64 算，再逐级校验，避免 i32 溢出后强转 usize 变成野地址
+            let si = match (sy as i64).checked_mul(sw as i64).and_then(|v| v.checked_add(sx as i64)) {
+                Some(v) if v >= 0 => (v as usize) * 4,
+                _ => continue,
+            };
             if si + 3 >= src.len() {
                 continue;
             }
@@ -440,6 +456,19 @@ impl Assets {
         if text.is_empty() || px <= 0 {
             return;
         }
+        // GDI+ 会直接往 cv.buf 里写像素：进 FFI 之前必须确认尺寸与缓冲完全对得上，
+        // 否则一旦长度对不上，GDI+ 就是在往缓冲区外面写（这是最典型的"随机写崩溃"来源）
+        if cv.w <= 0 || cv.h <= 0 {
+            return;
+        }
+        let need = (cv.w as usize).checked_mul(cv.h as usize).and_then(|v| v.checked_mul(4));
+        if need != Some(cv.buf.len()) {
+            return;
+        }
+        let stride = match cv.w.checked_mul(4) {
+            Some(v) if v > 0 => v,
+            _ => return,
+        };
         let font = self.font(px, bold);
         if font.is_null() {
             return;
@@ -452,15 +481,42 @@ impl Assets {
         };
         let argb = 0xFF00_0000u32 | ((col[0] as u32) << 16) | ((col[1] as u32) << 8) | (col[2] as u32);
         let wide: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
-            let mut bmp: *mut c_void = std::ptr::null_mut();
-            let stride = cv.w * 4;
-            if GdipCreateBitmapFromScan0(cv.w, cv.h, stride, PIXEL_FORMAT_32BPP_ARGB, cv.buf.as_mut_ptr(), &mut bmp) != 0 || bmp.is_null() {
-                return;
+
+        // 同一块画布缓冲复用一套 bitmap+graphics（缓冲换了就重建）
+        let key = (cv.buf.as_ptr() as usize, cv.w, cv.h);
+        let stale = match self.ui_cache {
+            Some((p, w, h, _, _)) => p != key.0 || w != key.1 || h != key.2,
+            None => true,
+        };
+        if stale {
+            if let Some((_, _, _, old_b, old_g)) = self.ui_cache.take() {
+                unsafe {
+                    if !old_g.is_null() {
+                        GdipDeleteGraphics(old_g);
+                    }
+                    if !old_b.is_null() {
+                        GdipDisposeImage(old_b);
+                    }
+                }
             }
-            let mut g: *mut c_void = std::ptr::null_mut();
-            GdipGetImageGraphicsContext(bmp, &mut g);
-            GdipSetTextRenderingHint(g, 5);
+            unsafe {
+                let mut bmp: *mut c_void = std::ptr::null_mut();
+                if GdipCreateBitmapFromScan0(cv.w, cv.h, stride, PIXEL_FORMAT_32BPP_ARGB, cv.buf.as_mut_ptr(), &mut bmp) == 0 && !bmp.is_null() {
+                    let mut g: *mut c_void = std::ptr::null_mut();
+                    if GdipGetImageGraphicsContext(bmp, &mut g) == 0 && !g.is_null() {
+                        GdipSetTextRenderingHint(g, 5);
+                        self.ui_cache = Some((key.0, key.1, key.2, bmp, g));
+                    } else {
+                        GdipDisposeImage(bmp);
+                    }
+                }
+            }
+        }
+        let g = match self.ui_cache {
+            Some((_, _, _, _, g)) if !g.is_null() => g,
+            _ => return,
+        };
+        unsafe {
             let mut brush: *mut c_void = std::ptr::null_mut();
             GdipCreateSolidFill(argb, &mut brush);
             let mut sf: *mut c_void = std::ptr::null_mut();
@@ -471,8 +527,7 @@ impl Assets {
             GdipDrawString(g, wide.as_ptr(), wide.len() as i32, font, &rect, sf, brush);
             GdipDeleteStringFormat(sf);
             GdipDeleteBrush(brush);
-            GdipDeleteGraphics(g);
-            GdipDisposeImage(bmp);
         }
     }
 }
+
