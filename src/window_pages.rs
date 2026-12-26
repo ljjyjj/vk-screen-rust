@@ -21,9 +21,9 @@ fn page_scene(a: &mut App, p: &Pal, c: &Ctx) {
         let body = Rect::new(r.l + s(20), r.t + s(54), r.r - s(20), r.t + s(54) + s(300));
         rnd(&mut a.cv, body.inset(s(1)), s(10), [0, 0, 0], 1.0);
         if is_cold {
-            thumb(a, body, &a.cold_tmp.clone(), c.cw, c.ch, s(10), true);
+            thumb_borrowed(a, body, true, c.cw, c.ch, s(10));
         } else {
-            thumb(a, body, &a.box_tmp.clone(), c.bw, c.bh, s(10), true);
+            thumb_borrowed(a, body, false, c.bw, c.bh, s(10));
         }
 
         // 预设
@@ -297,8 +297,44 @@ impl App {
 
 /* ---------------- 绘制主流程 ---------------- */
 
+/// 预览缓冲的"借出-归还"守卫。
+/// 以前是 paint() 里手动 swap 出去、画完再 swap 回来；只要中间有一条提前 return（或者哪天
+/// 有人加了个 `?`），缓冲就永远留在 App 里，渲染线程接着往 UiData 里的空 Vec 写。
+/// 现在交给 Drop：无论从哪儿离开 paint，缓冲都一定还回去。
+struct BufSwap {
+    ui: Arc<Mutex<UiData>>,
+    cold: *mut Vec<u8>,
+    boxf: *mut Vec<u8>,
+}
+
+impl BufSwap {
+    fn take(ui: &Arc<Mutex<UiData>>, cold: *mut Vec<u8>, boxf: *mut Vec<u8>) -> BufSwap {
+        if let Ok(mut u) = ui.lock() {
+            unsafe {
+                std::mem::swap(&mut u.cold, &mut *cold);
+                std::mem::swap(&mut u.boxf, &mut *boxf);
+            }
+        }
+        BufSwap { ui: ui.clone(), cold, boxf }
+    }
+}
+
+impl Drop for BufSwap {
+    fn drop(&mut self) {
+        if let Ok(mut u) = self.ui.lock() {
+            unsafe {
+                std::mem::swap(&mut u.cold, &mut *self.cold);
+                std::mem::swap(&mut u.boxf, &mut *self.boxf);
+            }
+        }
+    }
+}
+
 fn paint(hwnd: Hwnd, hdc: Hdc) {
-    let a = app();
+    let a = match app_mut(hwnd) {
+        Some(v) => v,
+        None => return,
+    };
     let mut pr = Rect::new(0, 0, 0, 0);
     unsafe { GetClientRect(hwnd, &mut pr) };
     let pw = pr.r.max(1);
@@ -311,14 +347,16 @@ fn paint(hwnd: Hwnd, hdc: Hdc) {
     a.hits.clear();
     a.drops.clear();
 
-    // 预览缓冲用 swap 取出来，避免每帧拷 2MB
-    let (cfg, status, online, cw, ch, bw, bh, frames, fps, fails, devices, cpu, up) = {
-        let mut u = match a.ui.lock() {
+    // 预览缓冲借出来（不拷贝 2MB），由 _swap 的 Drop 负责还回去
+    let cold_p = &mut a.cold_tmp as *mut Vec<u8>;
+    let box_p = &mut a.box_tmp as *mut Vec<u8>;
+    let _swap = BufSwap::take(&a.ui, cold_p, box_p);
+
+    let (cfg, status, online, cw0, ch0, bw0, bh0, frames, fps, fails, devices, cpu, up) = {
+        let u = match a.ui.lock() {
             Ok(v) => v,
             Err(_) => return,
         };
-        std::mem::swap(&mut u.cold, &mut a.cold_tmp);
-        std::mem::swap(&mut u.boxf, &mut a.box_tmp);
         (
             u.cfg.clone(),
             u.status.clone(),
@@ -336,6 +374,17 @@ fn paint(hwnd: Hwnd, hdc: Hdc) {
         )
     };
     let _ = &status;
+    // 尺寸与缓冲长度必须自洽：对不上就当作"还没有画面"，绝不让绘制按错误的 w/h 去读缓冲
+    let (cw, ch) = if cw0 > 0 && ch0 > 0 && (cw0 as usize).saturating_mul(ch0 as usize).saturating_mul(4) == a.cold_tmp.len() {
+        (cw0, ch0)
+    } else {
+        (0, 0)
+    };
+    let (bw, bh) = if bw0 > 0 && bh0 > 0 && (bw0 as usize).saturating_mul(bh0 as usize).saturating_mul(4) == a.box_tmp.len() {
+        (bw0, bh0)
+    } else {
+        (0, 0)
+    };
     let p = pal(&cfg.theme);
     let c = Ctx {
         online,
@@ -379,12 +428,6 @@ fn paint(hwnd: Hwnd, hdc: Hdc) {
     }
     statusbar(a, &p, &c);
     drop_overlay(a, &p); // 下拉列表永远在最上层
-
-    // 还原预览缓冲（所有权还给 UiData，下一帧渲染线程会覆盖）
-    if let Ok(mut u) = a.ui.lock() {
-        std::mem::swap(&mut u.cold, &mut a.cold_tmp);
-        std::mem::swap(&mut u.boxf, &mut a.box_tmp);
-    }
 
     // 一次贴到窗口
     let bi = BitmapInfo {
@@ -545,7 +588,10 @@ fn save_cfg(a: &App) {
 }
 
 fn on_click(hwnd: Hwnd, px: i32, py: i32) {
-    let a = app();
+    let a = match app_mut(hwnd) {
+        Some(v) => v,
+        None => return,
+    };
     let hit = hit_test(a, px, py);
     wlog(&format!("click {px},{py} -> {hit:?}"));
 
@@ -749,6 +795,8 @@ fn on_click(hwnd: Hwnd, px: i32, py: i32) {
 const WM_TRAY: u32 = 0x8001;
 /// 别的线程请窗口线程把主窗拉回前台
 const WM_SHOWREQ: u32 = 0x8002;
+/// 别的线程请窗口线程结束消息循环（优雅退出，让 Drop 都跑到）
+const WM_REQQUIT: u32 = 0x8003;
 
 fn tray_add(a: &App) {
     if a.hicon == 0 {
@@ -818,9 +866,12 @@ extern "system" fn wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isize {
             0
         }
         0x0200 => {
-            let a = app();
-            let x = (l & 0xffff) as i32;
-            let y = ((l >> 16) & 0xffff) as i32;
+            let a = match app_mut(hwnd) {
+                Some(v) => v,
+                None => return 0,
+            };
+            let x = (l & 0xffff) as u16 as i16 as i32;
+            let y = ((l >> 16) & 0xffff) as u16 as i16 as i32;
             let h = hit_test(a, x, y);
             if h != a.hover {
                 a.hover = h;
@@ -829,9 +880,14 @@ extern "system" fn wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isize {
             0
         }
         0x0202 => {
-            let x = (l & 0xffff) as i32;
-            let y = ((l >> 16) & 0xffff) as i32;
+            let x = (l & 0xffff) as u16 as i16 as i32;
+            let y = ((l >> 16) & 0xffff) as u16 as i16 as i32;
             on_click(hwnd, x, y);
+            0
+        }
+        WM_REQQUIT => {
+            wlog("收到退出请求 -> PostQuitMessage（走正常返回路径，不 process::exit）");
+            unsafe { PostQuitMessage(0) };
             0
         }
         WM_TRAY => {
@@ -857,12 +913,20 @@ extern "system" fn wndproc(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isize {
             unsafe {
                 ShowWindow(hwnd, 0);
             }
-            let a = app();
-            tray_add(a);
+            if let Some(a) = app_mut(hwnd) {
+                tray_add(a);
+            }
             0
         }
         0x0002 => {
-            wlog("WM_DESTROY -> PostQuitMessage");
+            // 窗口销毁：把实例指针从 USERDATA 摘掉并释放（Assets 的 GDI+ 句柄随之收掉），
+            // 原子 HWND 清零，避免退出时序里别的线程往已销毁的窗口发消息。
+            let old = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut App;
+            if !old.is_null() {
+                unsafe { drop(Box::from_raw(old)) };
+            }
+            HWND.store(0, Ordering::SeqCst);
+            wlog("WM_DESTROY -> 清 USERDATA/HWND，PostQuitMessage");
             unsafe { PostQuitMessage(0) };
             0
         }
@@ -913,8 +977,8 @@ pub fn run(ui: Arc<Mutex<UiData>>) {
             mem_at: None,
             boot: None,
         });
-        APP = Box::into_raw(a);
-        SCALE = sc;
+        let aptr = Box::into_raw(a);
+        set_scale(sc);
 
         let inst = GetModuleHandleW(std::ptr::null());
         let cls_name = wide("VKPanelWnd5");
@@ -954,10 +1018,16 @@ pub fn run(ui: Arc<Mutex<UiData>>) {
             inst,
             std::ptr::null_mut(),
         );
-        app().hwnd = hwnd;
+        if hwnd == 0 {
+            wlog("CreateWindowExW 失败：窗口没建起来，直接结束窗口线程");
+            return;
+        }
+        // 实例指针交给窗口自己保管：此后只有本线程处理该窗口的消息时才拿得到，没有全局可变量
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, aptr as isize);
+        (*aptr).hwnd = hwnd;
         HWND.store(hwnd, Ordering::SeqCst);
 
-        // 深色标题栅（Win10 1809+ / Win11）
+        // 深色标题栏（Win10 1809+ / Win11）
         let dark: i32 = 1;
         DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as *const c_void, 4);
         let border: u32 = 0x0020_1A12; // BGR，跟窗口底色接近
