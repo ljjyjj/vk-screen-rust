@@ -9,6 +9,9 @@ pub struct Canvas {
     pub w: i32,
     pub h: i32,
     pub buf: Vec<u8>,
+    /// 单调递增的实例号。堆地址会被复用（反复 new 同样尺寸的 Canvas 时几乎必然复用），
+    /// 所以“缓存是不是指向同一块画布”只能用实例号判断，不能用 buf.as_ptr()。
+    pub id: u64,
 }
 
 fn glyph(ch: char) -> [u8; 7] {
@@ -61,7 +64,14 @@ fn glyph(ch: char) -> [u8; 7] {
 
 impl Canvas {
     pub fn new(w: i32, h: i32) -> Canvas {
-        Canvas { w, h, buf: vec![0u8; (w * h * 4) as usize] }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let w = w.max(1);
+        let h = h.max(1);
+        // 尺寸一律用 i64 算再转 usize：i32 相乘溢出后强转 usize 会变成天文数字，
+        // 直接 vec![0; 天文数字] 就是一次“必崩”的分配
+        let n = (w as i64).saturating_mul(h as i64).saturating_mul(4);
+        Canvas { w, h, buf: vec![0u8; n as usize], id }
     }
 
     pub fn clear(&mut self, col: Col) {
