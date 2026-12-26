@@ -214,10 +214,10 @@ pub struct Assets {
     family: *mut c_void,
     fonts: HashMap<i64, *mut c_void>,
     pub log: Vec<String>,
-    /// UI 文字批处理缓存：(buffer 指针, w, h, GDI+ bitmap, graphics)。
+    /// UI 文字批处理缓存：(画布实例号, w, h, GDI+ bitmap, graphics)。
     /// 以前每画一行字都新建/销毁一次整屏 bitmap，一屏 80 行字就是 80 次 3MB 位图对象，
-    /// 又慢又抖；同一个画布缓冲区复用一套 bitmap+graphics 就够了。
-    ui_cache: Option<(usize, i32, i32, *mut c_void, *mut c_void)>,
+    /// 又慢又抖；同一个画布复用一套 bitmap+graphics 就够了。
+    ui_cache: Option<(u64, i32, i32, *mut c_void, *mut c_void)>,
 }
 
 /// 线程约束（重要，改代码前先读）：
@@ -226,8 +226,8 @@ pub struct Assets {
 ///   - 渲染线程：`main.rs` 里 `Assets::new(dir, true)` 在 spawn 的闭包内部创建，只有该线程碰；
 ///   - 窗口线程：`window.rs` 里自己一份，只有 UI 线程碰；
 ///   - HTTP 预览：`gui::Shared::preview_assets`，外面套 `Mutex`，同一时刻只有一个请求线程在用。
-/// 也就是说跨线程只"先后"使用、不"同时"使用（Mutex 保证），这是 GDI+ 能接受的用法。
-/// 下面这个 Send 只是为了能塞进 `Arc<Mutex<Shared>>`；**不要**把它理解成"Assets 可以随便跨线程共享"。
+/// 也就是说跨线程只“先后”使用、不“同时”使用（Mutex 保证），这是 GDI+ 能接受的用法。
+/// 下面这个 Send 只是为了能塞进 `Arc<Mutex<Shared>>`；**不要**把它理解成“Assets 可以随便跨线程共享”。
 unsafe impl Send for Assets {}
 
 impl Assets {
@@ -457,7 +457,7 @@ impl Assets {
             return;
         }
         // GDI+ 会直接往 cv.buf 里写像素：进 FFI 之前必须确认尺寸与缓冲完全对得上，
-        // 否则一旦长度对不上，GDI+ 就是在往缓冲区外面写（这是最典型的"随机写崩溃"来源）
+        // 否则一旦长度对不上，GDI+ 就是在往缓冲区外面写（这是最典型的“随机写崩溃”来源）
         if cv.w <= 0 || cv.h <= 0 {
             return;
         }
@@ -482,8 +482,11 @@ impl Assets {
         let argb = 0xFF00_0000u32 | ((col[0] as u32) << 16) | ((col[1] as u32) << 8) | (col[2] as u32);
         let wide: Vec<u16> = text.encode_utf16().collect();
 
-        // 同一块画布缓冲复用一套 bitmap+graphics（缓冲换了就重建）
-        let key = (cv.buf.as_ptr() as usize, cv.w, cv.h);
+        // 同一块画布复用一套 bitmap+graphics（换了画布实例就重建）。
+        // 这里用 Canvas 的实例号，而不是 buf.as_ptr()：堆地址会被复用，
+        // 反复 new 同尺寸的画布时新 Vec 很可能拿到同一个地址，用地址当 key 会命中
+        // “过期但地址相同”的 bitmap，使 GDI+ 往一块已经不属于它的内存里写。
+        let key = (cv.id, cv.w, cv.h);
         let stale = match self.ui_cache {
             Some((p, w, h, _, _)) => p != key.0 || w != key.1 || h != key.2,
             None => true,
@@ -517,16 +520,49 @@ impl Assets {
             _ => return,
         };
         unsafe {
+            // GDI+ 每个 Create 都要收返回值：失败时句柄是空的，再丢给 DrawString
+            // 就是一次“参数非法 / 空指针解引用”，而且随机会崩在 gdiplus 内部
             let mut brush: *mut c_void = std::ptr::null_mut();
-            GdipCreateSolidFill(argb, &mut brush);
+            if GdipCreateSolidFill(argb, &mut brush) != 0 || brush.is_null() {
+                return;
+            }
             let mut sf: *mut c_void = std::ptr::null_mut();
-            GdipCreateStringFormat(0, 0, &mut sf);
+            if GdipCreateStringFormat(0, 0, &mut sf) != 0 || sf.is_null() {
+                GdipDeleteBrush(brush);
+                return;
+            }
             GdipSetStringFormatAlign(sf, a);
             GdipSetStringFormatLineAlign(sf, 0);
             let rect = RectF { x: rx as f32, y: y as f32, w: rw.max(1) as f32, h };
             GdipDrawString(g, wide.as_ptr(), wide.len() as i32, font, &rect, sf, brush);
             GdipDeleteStringFormat(sf);
             GdipDeleteBrush(brush);
+        }
+    }
+}
+
+/// GDI+ 的 Family / Font / 临时 Bitmap / Graphics 都是原生句柄，不会跟着 Rust 的 Vec 自动回收。
+/// 以前没写 Drop，进程里每次重建 Assets 就漏一批；现在统一在这里还回去。
+impl Drop for Assets {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some((_, _, _, b, g)) = self.ui_cache.take() {
+                if !g.is_null() {
+                    GdipDeleteGraphics(g);
+                }
+                if !b.is_null() {
+                    GdipDisposeImage(b);
+                }
+            }
+            for (_, f) in self.fonts.drain() {
+                if !f.is_null() {
+                    GdipDeleteFont(f);
+                }
+            }
+            if !self.family.is_null() {
+                GdipDeleteFontFamily(self.family);
+                self.family = std::ptr::null_mut();
+            }
         }
     }
 }
