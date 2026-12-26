@@ -20,7 +20,7 @@ fn main() {
     // 单实例：内核互斥量兜底（比端口/窗口名可靠，开机同时双击也不会起来两份）
     if !window::single_instance() {
         window::activate_existing();
-        trace_exit("single_instance 说已有一份在跑，本次退出", 1);
+        trace_exit("single_instance 说已经有一份在跑，本次退出", 1);
         return;
     }
     if window::activate_existing() {
@@ -158,12 +158,20 @@ fn main() {
                 let quit_now = { rt.lock().unwrap().quit };
                 if quit_now {
                     push::append_log(&log, "quit requested -> graceful shutdown");
-                    trace_exit("quit 标志 -> 渲染线程优雅收桥", 3);
+                    trace_exit("quit 标志 -> 渲染线程优雅收桥，再请窗口线程收尾", 3);
                     if let Some(mut b) = bridge.take() {
                         b.retire();
                     }
-                    std::thread::sleep(Duration::from_millis(200));
-                    std::process::exit(0);
+                    // 这里**不能** std::process::exit：那会跳过所有 Drop（USB 管道、GDI+ 句柄、
+                    // 文件句柄全部原地不管）。改成请窗口线程结束消息循环 → run() 正常返回 →
+                    // 主线程收尾 → 进程自然退出。
+                    if !window::request_quit() {
+                        push::append_log(&log, "no window handle -> fallback exit(0)");
+                        trace_exit("窗口不存在，兜底 process::exit", 6);
+                        std::thread::sleep(Duration::from_millis(300));
+                        std::process::exit(0);
+                    }
+                    break;
                 }
                 let mut restart = {
                     let mut r = rt.lock().unwrap();
@@ -424,10 +432,24 @@ fn main() {
             r.quit = true;
         }
     }
-    // 渲染线程看到 quit 会 retire() 桥（关管道 → 轮询 → 兜底 kill）再 process::exit(0)；
-    // 这段只是兜底：正常情况下走不到返回
-    std::thread::sleep(Duration::from_millis(2500));
-    trace_exit("兜底：主线程走完仍在，直接返回", 5);
+    // 渲染线程在退出前已经 retire() 过桥（关管道 → 轮询 → 兜底 kill），
+    // 这里只留一点时间让它把最后一行日志写完，然后正常返回结束进程（所有 Drop 都会跑到）
+    std::thread::sleep(Duration::from_millis(400));
+    trace_exit("兜底：主线程正常返回", 5);
+    close_crash_fd();
+}
+
+/// 正常退出时把崩溃日志句柄关掉；异常路径里不关（进程马上就没了，交给系统回收）。
+fn close_crash_fd() {
+    extern "system" {
+        fn CloseHandle(h: isize) -> i32;
+    }
+    let h = CRASH_FD.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            CloseHandle(h);
+        }
+    }
 }
 
 /* ---------------- 崩溃自记 ---------------- */
@@ -436,6 +458,29 @@ fn main() {
 extern "system" {
     fn SetUnhandledExceptionFilter(f: usize) -> usize;
     fn RtlCaptureStackBackTrace(skip: u32, frames: u32, buf: *mut *mut std::ffi::c_void, hash: *mut u32) -> u16;
+    fn WriteFile(h: isize, buf: *const std::ffi::c_void, n: u32, written: *mut u32, ov: *mut std::ffi::c_void) -> i32;
+}
+
+/// 崩溃时专用的日志句柄：启动时就打开好，异常处理里只做 WriteFile。
+/// 异常里绝不能碰 Rust 的堆（malloc）——如果崩在堆锁内部，再分配就是二次崩溃，
+/// 现场会被"探针自己"吃掉，看起来就变成"什么都没有就没了"。
+static CRASH_FD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static mut CRASH_BUF: [u8; 768] = [0; 768];
+
+unsafe fn buf_push(buf: &mut [u8], pos: &mut usize, s: &[u8]) {
+    let n = s.len().min(buf.len().saturating_sub(*pos));
+    buf[*pos..*pos + n].copy_from_slice(&s[..n]);
+    *pos += n;
+}
+
+unsafe fn buf_hex(buf: &mut [u8], pos: &mut usize, v: usize, digits: usize) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut i = digits;
+    while i > 0 {
+        i -= 1;
+        let d = ((v >> (i * 4)) & 0xF) as usize;
+        buf_push(buf, pos, &[HEX[d]]);
+    }
 }
 
 #[repr(C)]
@@ -474,25 +519,39 @@ fn crash_log(msg: &str) {
 }
 
 extern "system" fn on_fatal(info: *mut ExceptionPointers) -> i32 {
-    let mut s = String::from("[FATAL] 未处理异常：");
-    if !info.is_null() && unsafe { !(*info).record.is_null() } {
-        let r = unsafe { &*(*info).record };
-        let base = exe_base();
-        let rva = (r.address as usize).wrapping_sub(base);
-        s.push_str(&format!("code=0x{:08X} rva=0x{:X} ", r.code, rva));
-        if r.n_params >= 2 {
-            s.push_str(&format!("info0={} write_addr=0x{:X} ", r.info[0], r.info[1]));
+    unsafe {
+        let buf = &mut *std::ptr::addr_of_mut!(CRASH_BUF);
+        let mut p = 0usize;
+        buf_push(buf, &mut p, b"[FATAL] unhandled exception code=0x");
+        if !info.is_null() && !(*info).record.is_null() {
+            let r = &*(*info).record;
+            let base = exe_base();
+            let rva = (r.address as usize).wrapping_sub(base);
+            buf_hex(buf, &mut p, r.code as usize, 8);
+            buf_push(buf, &mut p, b" rva=0x");
+            buf_hex(buf, &mut p, rva, 8);
+            if r.n_params >= 2 {
+                buf_push(buf, &mut p, b" write_addr=0x");
+                buf_hex(buf, &mut p, r.info[1] as usize, 16);
+            }
+            // 栈帧只记前 12 层：配合 add `-C link-arg=/MAP` 生成的 .map 才能翻回函数名
+            let mut frames = [std::ptr::null_mut::<std::ffi::c_void>(); 12];
+            let n = RtlCaptureStackBackTrace(2, 12, frames.as_mut_ptr(), std::ptr::null_mut());
+            buf_push(buf, &mut p, b"\n  stack:");
+            for i in 0..n as usize {
+                buf_push(buf, &mut p, b" 0x");
+                buf_hex(buf, &mut p, (frames[i] as usize).wrapping_sub(base), 16);
+            }
+        } else {
+            buf_push(buf, &mut p, b"<no record>");
         }
-        let mut frames = [std::ptr::null_mut::<std::ffi::c_void>(); 32];
-        let n = unsafe { RtlCaptureStackBackTrace(2, 32, frames.as_mut_ptr(), std::ptr::null_mut()) };
-        s.push_str("\n  栈：");
-        for i in 0..n as usize {
-            let a = frames[i] as usize;
-            s.push_str(&format!(" 0x{:X}", a.wrapping_sub(base)));
+        buf_push(buf, &mut p, b"\n");
+        let h = CRASH_FD.load(std::sync::atomic::Ordering::Relaxed);
+        if h != 0 {
+            let mut written: u32 = 0;
+            WriteFile(h, buf.as_ptr() as *const std::ffi::c_void, p as u32, &mut written, std::ptr::null_mut());
         }
-        s.push('\n');
     }
-    crash_log(&s);
     0 // EXCEPTION_CONTINUE_SEARCH：交给系统照常处理（照常生成 dump）
 }
 
@@ -503,7 +562,14 @@ fn exe_base() -> usize {
     unsafe { GetModuleHandleW(std::ptr::null()) as usize }
 }
 
-fn install_crash_handlers(_log: &PathBuf) {
+fn install_crash_handlers(log: &PathBuf) {
+    // 先把日志句柄开好，异常处理里只做裸 WriteFile（不分配、不格式化）
+    {
+        use std::os::windows::io::IntoRawHandle;
+        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(log) {
+            CRASH_FD.store(f.into_raw_handle() as isize, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
     std::panic::set_hook(Box::new(|info| {
         let loc = info
             .location()
