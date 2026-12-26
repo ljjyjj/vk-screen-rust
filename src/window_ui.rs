@@ -131,6 +131,22 @@ fn thumb(a: &mut App, r: Rect, src: &[u8], sw: i32, sh: i32, rad: i32, cover: bo
     blit_fit(&mut a.cv, src, sw, sh, r, rad, cover);
 }
 
+/// 借出预览缓冲画缩略图：take 出来画完再放回去，避免每帧 clone 一份 1MB 的 Vec
+/// （以前是 `&a.cold_tmp.clone()`，1080p 下每帧白拷两兆多，是 UI 掉帧和内存抖动的来源之一）
+fn thumb_borrowed(a: &mut App, r: Rect, cold: bool, sw: i32, sh: i32, rad: i32) {
+    let mut buf = if cold {
+        std::mem::take(&mut a.cold_tmp)
+    } else {
+        std::mem::take(&mut a.box_tmp)
+    };
+    thumb(a, r, &buf, sw, sh, rad, true);
+    if cold {
+        a.cold_tmp = buf;
+    } else {
+        a.box_tmp = buf;
+    }
+}
+
 fn in_round(px: i32, py: i32, w: i32, h: i32, rad: i32) -> bool {
     let r = rad.max(0);
     if r == 0 {
@@ -320,7 +336,7 @@ fn topbar(a: &mut App, p: &Pal) {
     let r1 = R(66, 8, 600, 36);
     tlx(a, r1.l, r1, "VK 双屏控制台", 17, p.txt, true);
     let r2 = R(66, 30, 600, 52);
-    tlx(a, r2.l, r2, &format!("v{} · Rust 引擎 · 后台常驼 · 不占 GPU", env!("CARGO_PKG_VERSION")), 12, p.dim2, false);
+    tlx(a, r2.l, r2, &format!("v{} · Rust 引擎 · 后台常驻 · 不占 GPU", env!("CARGO_PKG_VERSION")), 12, p.dim2, false);
 }
 
 #[inline(never)]
@@ -405,7 +421,7 @@ fn device_card(
         let pr = Rect::new(body.l, body.t + (body.h() - side) / 2, body.l + side, body.t + (body.h() - side) / 2 + side);
         rnd(&mut a.cv, pr.inset(s(1)), s(10), [0, 0, 0], 1.0);
         if c.cw > 0 && c.ch > 0 {
-            thumb(a, pr, &a.cold_tmp.clone(), c.cw, c.ch, s(10), true);
+            thumb_borrowed(a, pr, true, c.cw, c.ch, s(10));
         } else {
             let mid = Rect::new(pr.l, pr.cy() - s(10), pr.r, pr.cy() + s(10));
             tcx(a, mid, "等待画面…", 12, p.dim2, false);
@@ -429,7 +445,7 @@ fn device_card(
         let pr = Rect::new(body.l, body.t, body.r, body.b);
         rnd(&mut a.cv, pr.inset(s(1)), s(10), [0, 0, 0], 1.0);
         if c.bw > 0 && c.bh > 0 {
-            thumb(a, pr, &a.box_tmp.clone(), c.bw, c.bh, s(10), true);
+            thumb_borrowed(a, pr, false, c.bw, c.bh, s(10));
         } else {
             let mid = Rect::new(pr.l, pr.cy() - s(10), pr.r, pr.cy() + s(10));
             tcx(a, mid, "等待画面…", 12, p.dim2, false);
@@ -475,7 +491,7 @@ fn page_home(a: &mut App, p: &Pal, c: &Ctx) {
     let lab1 = Rect::new(x0, r1y, x0 + s(76), r1y + s(56));
     tlx(a, lab1.l, lab1, "冷屏场景", 13, p.dim, false);
     let th1 = Rect::new(x0 + s(76), r1y, x0 + s(76) + s(86), r1y + s(50));
-    thumb(a, th1, &a.cold_tmp.clone(), c.cw, c.ch, s(8), true);
+    thumb_borrowed(a, th1, true, c.cw, c.ch, s(8));
     let dd1 = Rect::new(th1.r + s(10), r1y + s(5), th1.r + s(10) + s(116), r1y + s(45));
     let cold_sel = if a.cfg_cold_scene() {
         3
@@ -491,7 +507,7 @@ fn page_home(a: &mut App, p: &Pal, c: &Ctx) {
     let lab2 = Rect::new(x0, r2y, x0 + s(76), r2y + s(56));
     tlx(a, lab2.l, lab2, "机箱屏场景", 13, p.dim, false);
     let th2 = Rect::new(x0 + s(76), r2y, x0 + s(76) + s(86), r2y + s(50));
-    thumb(a, th2, &a.box_tmp.clone(), c.bw, c.bh, s(8), true);
+    thumb_borrowed(a, th2, false, c.bw, c.bh, s(8));
     let dd2 = Rect::new(th2.r + s(10), r2y + s(5), th2.r + s(10) + s(116), r2y + s(45));
     let box_sel = if a.cfg_box_scene() {
         3
@@ -585,3 +601,5 @@ fn page_home(a: &mut App, p: &Pal, c: &Ctx) {
     let web = Rect::new(x2, by + s(50), xr, by + s(70));
     tlx(a, web.l, web, "网页控制台 http://127.0.0.1:8787 （可选，不装浏览器也能用本窗口）", 11, p.dim2, false);
 }
+
+
